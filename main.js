@@ -67,6 +67,35 @@ ${e.querySelector("parsererror").innerText}`);return e}});var Hl={};gn(Hl,{Fixed
             grid-column: 1 / -1;
             grid-row: 1 / -1;
             overflow: auto;
+            /* fleur-epub patch: \u6EDA\u52A8\u6761\u8D34\u8FB9\u8BBE\u8BA1\u3002\u7CFB\u7EDF\u300C\u59CB\u7EC8\u663E\u793A\u6EDA\u52A8\u6761\u300D\u65F6 UA \u9ED8\u8BA4\u662F
+               \u767D\u8272\u8F68\u9053 + 15px \u5360\u4F4D\uFF0C\u6B63\u6587\u53F3\u4FA7\u4F1A\u7559\u4E00\u6761\u767D\u8FB9\uFF1B\u8FD9\u91CC\u6539\u4E3A\u900F\u660E\u8F68\u9053\u7684\u7EC6\u6761\uFF0C
+               thumb \u8D34\u53F3\u8FB9\u7F18\uFF0C\u89C6\u89C9\u4E0A\u6EDA\u52A8\u6761\u538B\u5728\u9875\u8FB9\u8DDD\u4E0A\u800C\u4E0D\u6324\u51FA\u4E00\u5757\u767D\u5E26\u3002 */
+            scrollbar-width: thin;
+            scrollbar-color: rgba(60, 40, 20, 0.32) transparent;
+        }
+        :host([flow="scrolled"]) #container::-webkit-scrollbar {
+            width: 8px;
+        }
+        :host([flow="scrolled"]) #container::-webkit-scrollbar-track {
+            background: transparent;
+        }
+        :host([flow="scrolled"]) #container::-webkit-scrollbar-thumb {
+            background: rgba(60, 40, 20, 0.32);
+            border-radius: 4px;
+        }
+        :host([flow="scrolled"]) #container::-webkit-scrollbar-thumb:hover {
+            background: rgba(60, 40, 20, 0.5);
+        }
+        @media (prefers-color-scheme: dark) {
+            :host([flow="scrolled"]) #container {
+                scrollbar-color: rgba(240, 230, 215, 0.32) transparent;
+            }
+            :host([flow="scrolled"]) #container::-webkit-scrollbar-thumb {
+                background: rgba(240, 230, 215, 0.32);
+            }
+            :host([flow="scrolled"]) #container::-webkit-scrollbar-thumb:hover {
+                background: rgba(240, 230, 215, 0.5);
+            }
         }
         #header {
             grid-column: 3 / 4;

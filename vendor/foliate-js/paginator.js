@@ -581,6 +581,35 @@ export class Paginator extends HTMLElement {
             grid-column: 1 / -1;
             grid-row: 1 / -1;
             overflow: auto;
+            /* fleur-epub patch: 滚动条贴边设计。系统「始终显示滚动条」时 UA 默认是
+               白色轨道 + 15px 占位，正文右侧会留一条白边；这里改为透明轨道的细条，
+               thumb 贴右边缘，视觉上滚动条压在页边距上而不挤出一块白带。 */
+            scrollbar-width: thin;
+            scrollbar-color: rgba(60, 40, 20, 0.32) transparent;
+        }
+        :host([flow="scrolled"]) #container::-webkit-scrollbar {
+            width: 8px;
+        }
+        :host([flow="scrolled"]) #container::-webkit-scrollbar-track {
+            background: transparent;
+        }
+        :host([flow="scrolled"]) #container::-webkit-scrollbar-thumb {
+            background: rgba(60, 40, 20, 0.32);
+            border-radius: 4px;
+        }
+        :host([flow="scrolled"]) #container::-webkit-scrollbar-thumb:hover {
+            background: rgba(60, 40, 20, 0.5);
+        }
+        @media (prefers-color-scheme: dark) {
+            :host([flow="scrolled"]) #container {
+                scrollbar-color: rgba(240, 230, 215, 0.32) transparent;
+            }
+            :host([flow="scrolled"]) #container::-webkit-scrollbar-thumb {
+                background: rgba(240, 230, 215, 0.32);
+            }
+            :host([flow="scrolled"]) #container::-webkit-scrollbar-thumb:hover {
+                background: rgba(240, 230, 215, 0.5);
+            }
         }
         #header {
             grid-column: 3 / 4;
