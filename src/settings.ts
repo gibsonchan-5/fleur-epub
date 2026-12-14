@@ -20,8 +20,8 @@ import {
 import { getFleurDictBridge } from './dict-bridge';
 import { WordbookManagerModal } from './wordbook-manager-modal';
 
-/** 阅读背景主题：浅色 / 深色 / 暖黄 / 豆绿（微信读书式四色） */
-export type ReaderTheme = 'light' | 'dark' | 'sepia' | 'green';
+/** 阅读背景主题：浅色 / 深色 / 暖黄 / 豆绿 / 自定义背景图（微信读书式四色 + 上传图） */
+export type ReaderTheme = 'light' | 'dark' | 'sepia' | 'green' | 'custom';
 
 /** 对照翻译引擎：AI（大模型，支持文言→白话）/ 微软机翻（免密钥、快、零 token） */
 export type TranslationEngineKind = 'ai' | 'microsoft';
@@ -47,14 +47,28 @@ export interface FleurEpubSettings {
 	/** 翻页模式分栏数：1 = 单栏（默认），2 = 双栏 */
 	columns: 1 | 2;
 	/**
-	 * 桌面端脚注弹卡（默认关）。开启后桌面端点击书内脚注引用（注码/「注」图标）弹注解
+	 * 桌面端脚注弹卡（默认开）。开启后桌面端点击书内脚注引用（注码/「注」图标）弹注解
 	 * 内容卡（微信读书式，与移动端同源逻辑）；关闭则保持原行为——跳转到注解所在位置。
 	 * 移动端不受此项影响（始终弹卡）。
 	 */
 	footnotePopupOnDesktop: boolean;
+	/**
+	 * 一次性迁移标记（无 UI）：脚注弹卡早期版本默认关闭，老 data.json 里的 `false`
+	 * 只是当年的默认值而非用户选择。见 main.ts loadSettings 的升级逻辑。
+	 */
+	linkPopupMigrated?: boolean;
 	// ── 阅读外观（顶栏 Aa 面板，微信读书式） ──
 	/** 背景主题 */
 	theme: ReaderTheme;
+	/**
+	 * 自定义阅读背景图，双槽（theme = 'custom' 时取 customBgIdx 指向的槽）。
+	 * 每槽存压缩后的 JPEG data URI（导入时 canvas 缩到最长边 ≤1600px、质量 0.8）：
+	 * 阅读 iframe 是 srcdoc（opaque origin），app:// URL 不可靠，沿用字体库
+	 * 验证过的 base64 data URI 管线；随 settings 走 Remotely Save 同步不丢图。
+	 */
+	customBgs: string[];
+	/** 当前激活的自定义背景槽位（0 / 1；越界或空槽时回退浅色底） */
+	customBgIdx: number;
 	/** 页边距基准（px，foliate renderer margin 属性；项已在 Aa 面板拆为上下边距，此项保留作内部基准值） */
 	pageMargin: number;
 	/** 左边距（px，在对称页边距基础上的额外偏移；与右边距独立） */
@@ -202,8 +216,10 @@ export const DEFAULT_SETTINGS: FleurEpubSettings = {
 	fontSize: 16,
 	flow: 'scrolled',
 	columns: 1,
-	footnotePopupOnDesktop: false,
+	footnotePopupOnDesktop: true,
 	theme: 'light',
+	customBgs: ['', ''],
+	customBgIdx: 0,
 	pageMargin: 36,
 	marginLeft: 0,
 	marginRight: 0,
@@ -320,7 +336,7 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('脚注弹卡（桌面端）')
-			.setDesc('开启后点击书内注码/「注」图标弹注解内容卡（微信读书式）；关闭则点击后跳转到注解所在位置。移动端始终弹卡，不受此项影响。')
+			.setDesc('开启后点击书内注码/「注」图标弹注解内容卡（微信读书式，默认开启）；关闭则点击后跳转到注解所在位置。移动端始终弹卡，不受此项影响。')
 			.addToggle((tg) =>
 				tg
 					.setValue(this.plugin.settings.footnotePopupOnDesktop)
@@ -332,13 +348,14 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('背景主题')
-			.setDesc('阅读背景与配套文字配色（阅读页顶栏「Aa」面板可随时调整字号/行距/段距/上下边距/左右边距/字体）')
+			.setDesc('阅读背景与配套文字配色；「自定义」双槽背景图在阅读页顶栏「Aa」面板或移动端背景面板上传（右上角 × 或右键删除；可随时调整字号/行距/段距/上下边距/左右边距/字体）')
 			.addDropdown((drop) =>
 				drop
 					.addOption('light', '浅色')
 					.addOption('dark', '深色')
 					.addOption('sepia', '暖黄')
 					.addOption('green', '豆绿')
+					.addOption('custom', '自定义（上传背景图）')
 					.setValue(this.plugin.settings.theme)
 					.onChange(async (v) => {
 						this.plugin.settings.theme = v as typeof this.plugin.settings.theme;

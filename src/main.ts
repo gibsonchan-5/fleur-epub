@@ -409,10 +409,30 @@ export default class FleurEpubPlugin extends Plugin {
 		// 防止共享 DEFAULT_SETTINGS 数组引用；并补齐长度
 		const arr = Array.isArray(this.settings.customPrompts) ? this.settings.customPrompts : ['', '', ''];
 		this.settings.customPrompts = [arr[0] ?? '', arr[1] ?? '', arr[2] ?? ''];
+		// 迁移旧版单自定义背景（customBg: string）→ 双槽（customBgs: string[]）
+		const legacyBg = (this.settings as unknown as Record<string, unknown>).customBg;
+		if (typeof legacyBg === 'string' && legacyBg) {
+			if (!this.settings.customBgs?.[0]) this.settings.customBgs[0] = legacyBg;
+			delete (this.settings as unknown as Record<string, unknown>).customBg;
+		}
+		// 双槽长度补齐（防 DEFAULT_SETTINGS 数组引用共享 / 旧数据缺槽）
+		const bgs = Array.isArray(this.settings.customBgs) ? this.settings.customBgs : ['', ''];
+		this.settings.customBgs = [bgs[0] ?? '', bgs[1] ?? ''];
+		if (!Number.isInteger(this.settings.customBgIdx) || (this.settings.customBgIdx !== 0 && this.settings.customBgIdx !== 1)) {
+			this.settings.customBgIdx = 0;
+		}
 		// 兼容更旧的 'custom' 模式键 → custom-1
 		if ((this.settings.promptPreset as string) === 'custom') {
 			this.settings.promptPreset = 'custom-1';
 		}
+
+		// 脚注弹卡：早期版本桌面端默认关闭（默认值就是「跳转」），功能验证后改为默认开启。
+		// 老 data.json 里那个 false 只是当年的默认值而不是用户选择，一次性升级；
+		// linkPopupMigrated 落盘后再改就会被尊重，不会每次启动被改回来。
+		if (raw?.footnotePopupOnDesktop === false && raw?.linkPopupMigrated !== true) {
+			this.settings.footnotePopupOnDesktop = true;
+		}
+		this.settings.linkPopupMigrated = true;
 
 		// API Key 存入系统钥匙串；磁盘上若还留有明文，在这里迁走并清掉。
 		// 用户切到 data.json 模式时则反其道行之：文件即真相，不写钥匙串。

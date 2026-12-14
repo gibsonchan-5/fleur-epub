@@ -24,6 +24,21 @@ const TOOLBAR_ITEMS: Array<{ id: 'toc' | 'progress' | 'anns' | 'theme' | 'type';
 /** sheet 收起动画时长（与 CSS transition 保持一致） */
 const SHEET_ANIM_MS = 200;
 
+/** 自定义背景圆点：已上传 → data URI 缩略图铺满圆点；未上传 → 恢复底色露出「+」 */
+function paintCustomDot(dot: HTMLElement, bg: string): void {
+	if (bg) {
+		dot.addClass('has-image');
+		dot.setCssProps({
+			backgroundImage: `url("${bg}")`,
+			backgroundSize: 'cover',
+			backgroundPosition: 'center',
+		});
+	} else {
+		dot.removeClass('has-image');
+		dot.setCssProps({ backgroundImage: '' });
+	}
+}
+
 export class MobileChrome {
 	/** 底部工具栏元素（由 reader-view 挂到 contentEl） */
 	readonly toolbarEl: HTMLElement;
@@ -260,23 +275,74 @@ export class MobileChrome {
 		if (status.isConnected) status.setText(count ? `共 ${count} 条结果` : '没有找到结果');
 	}
 
-	/** 背景 sheet：四主题圆点（微信读书式），点击即换；Aa 面板内仍有完整背景行 */
+	/** 背景 sheet：四主题圆点（微信读书式）+ 双自定义背景槽（紧凑排布），点击即换；Aa 面板内仍有完整背景行 */
 	private openThemeSheet(): void {
-		const current = this.view.getReaderTheme();
 		this.openSheet('背景', (body) => {
 			const row = body.createDiv('fleur-epub-sheet-themes');
-			for (const [key, t] of Object.entries(READER_THEMES)) {
-				const item = row.createDiv('fleur-epub-sheet-theme');
-				const dot = item.createDiv('fleur-epub-sheet-theme-dot');
-				dot.setCssStyles({ background: t.bg });
-				item.createDiv('fleur-epub-sheet-theme-label').setText(t.label);
-				if (key === current) item.addClass('is-active');
-				item.addEventListener('click', () => {
-					row.findAll('.fleur-epub-sheet-theme').forEach((d) => d.removeClass('is-active'));
-					item.addClass('is-active');
-					void this.view.setReaderTheme(key as ReaderTheme);
-				});
-			}
+			// 整行重建：已上传槽位靠左按序排，空位「+」固定最右（两槽全满没有「+」，
+			// 删一个后「+」回到最右）。上传/删除改变槽位排布，须整体重画。
+			const build = () => {
+				row.empty();
+				const theme = this.view.getReaderTheme();
+				const activeSlot = this.view.getActiveCustomSlot();
+				for (const [key, t] of Object.entries(READER_THEMES)) {
+					if (key === 'custom') continue;
+					const item = row.createDiv('fleur-epub-sheet-theme');
+					const dot = item.createDiv('fleur-epub-sheet-theme-dot');
+					dot.setCssStyles({ background: t.bg });
+					item.createDiv('fleur-epub-sheet-theme-label').setText(t.label);
+					if (key === theme) item.addClass('is-active');
+					item.addEventListener('click', () => {
+						void this.view.setReaderTheme(key as ReaderTheme).then(build);
+					});
+				}
+				const filledSlots = ([0, 1] as const).filter((i) => this.view.getCustomBgAt(i));
+				for (const slot of filledSlots) {
+					// 已上传槽：点击切换；激活槽再点一次重新选图换图；「×」删除
+					const item = row.createDiv('fleur-epub-sheet-theme');
+					item.dataset.customSlot = String(slot);
+					const dot = item.createDiv('fleur-epub-sheet-theme-dot is-custom');
+					const del = dot.createSpan('fleur-epub-swatch-del');
+					del.innerHTML =
+						'<svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+					del.setAttribute('aria-label', `删除自定义背景 ${slot + 1}`);
+					paintCustomDot(dot, this.view.getCustomBgAt(slot));
+					item.createDiv('fleur-epub-sheet-theme-label').setText(`自定义 ${slot + 1}`);
+					if (theme === 'custom' && activeSlot === slot) item.addClass('is-active');
+					item.addEventListener('click', () => {
+						if (this.view.getReaderTheme() === 'custom'
+							&& this.view.getActiveCustomSlot() === slot) {
+							void this.view.chooseCustomBg(slot).then((ok) => {
+								if (ok) build();
+							});
+							return;
+						}
+						void this.view.activateCustomBg(slot).then(build);
+					});
+					del.addEventListener('click', (ev) => {
+						ev.preventDefault();
+						ev.stopPropagation();
+						if (!this.view.getCustomBgAt(slot)) return;
+						void this.view.deleteCustomBg(slot).then(build);
+					});
+				}
+				if (filledSlots.length < 2) {
+					// 空位「+」：永远排最右，点击上传进第一个空槽（成功后整行重建，缩略图归位）
+					const emptySlot = ([0, 1] as const).find((i) => !this.view.getCustomBgAt(i)) ?? 0;
+					const item = row.createDiv('fleur-epub-sheet-theme');
+					const dot = item.createDiv('fleur-epub-sheet-theme-dot is-custom');
+					dot.createSpan('fleur-epub-swatch-icon').innerHTML =
+						'<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>';
+					paintCustomDot(dot, '');
+					item.createDiv('fleur-epub-sheet-theme-label').setText('上传');
+					item.addEventListener('click', () => {
+						void this.view.chooseCustomBg(emptySlot).then((ok) => {
+							if (ok) build();
+						});
+					});
+				}
+			};
+			build();
 		});
 	}
 

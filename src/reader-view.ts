@@ -124,7 +124,22 @@ export const READER_THEMES: Record<ReaderTheme, {
 		border: 'rgba(60,90,60,.22)', link: '#3f7050', hover: 'rgba(0,0,0,.05)',
 		selection: 'rgba(70,130,80,.25)', codeBg: 'rgba(60,90,60,.08)', chrome: '#e3ece0',
 	},
+	// 自定义背景图：色板派生自浅色（纸张类浅色图上墨字可读性最佳）。
+	// bg 仅作图片加载前的兜底底色；真正铺图由 buildTypographyCss 注入 html::before。
+	custom: {
+		label: '自定义', bg: '#fcfbf7', text: '#262421', muted: '#6b686a',
+		border: 'rgba(0,0,0,.13)', link: '#3a6ea5', hover: 'rgba(0,0,0,.045)',
+		selection: 'rgba(90,140,200,.22)', codeBg: 'rgba(0,0,0,.05)', chrome: '#fffdf9',
+	},
 };
+
+/** 自定义背景 swatch 的「+」图标（未上传背景图时的占位提示） */
+const CUSTOM_BG_PLUS_SVG =
+	'<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>';
+
+/** 自定义背景 swatch 右上角的「×」删除角标 */
+const CUSTOM_BG_DEL_SVG =
+	'<svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
 
 /** 预置字体（macOS 系统自带为主，值为完整 CSS font-family 栈；'' = 跟随 Obsidian 全局文本字体） */
 const PRESET_FONTS: Array<{ label: string; stack: string }> = [
@@ -857,7 +872,7 @@ export class EpubReaderView extends FileView {
 			// 书内链接接管（微信读书式脚注弹卡）——先 preventDefault 拿下控制权，
 			// 再异步分级（脚注/尾注 → 内容卡片弹窗；其余链接自行 goTo 保持跳转）。
 			// 不能放行默认跳转再异步弹卡，否则脚注会「跳转 + 弹卡」双触发。
-			// 移动端始终接管；桌面端按设置开关（footnotePopupOnDesktop，默认关）：
+			// 移动端始终接管；桌面端按设置开关（footnotePopupOnDesktop，默认开）：
 			// 关闭时不接管，放行后由 foliate 自己 goTo(href)，
 			// 即原有的定向锚点跳转（滚动 / 翻页两种模式表现一致）。
 			view.addEventListener('link', (e: CustomEvent) => {
@@ -1351,6 +1366,117 @@ export class EpubReaderView extends FileView {
 		this.applyReaderStyles();
 	}
 
+	/** 当前激活槽位的自定义背景图（data URI；'' = 未上传/空槽） */
+	getCustomBg(): string {
+		return this.getCustomBgAt(this.plugin.settings.customBgIdx);
+	}
+
+	/** 指定槽位的自定义背景图（data URI；'' = 空槽） */
+	getCustomBgAt(slot: number): string {
+		return this.plugin.settings.customBgs[slot] ?? '';
+	}
+
+	/** 当前激活的自定义背景槽位（0 / 1） */
+	getActiveCustomSlot(): number {
+		return this.plugin.settings.customBgIdx;
+	}
+
+	/** 切换激活槽位（theme 保持/切为 custom；用于点击已上传槽位的缩略图） */
+	async activateCustomBg(slot: number): Promise<void> {
+		if (!this.getCustomBgAt(slot)) return;
+		this.plugin.settings.customBgIdx = slot;
+		this.plugin.settings.theme = 'custom';
+		await this.plugin.saveSettings();
+		this.applyReaderStyles();
+	}
+
+	/**
+	 * 自定义背景图上传入口（桌面 swatch / 移动端 sheet 共用）：
+	 * 文件选择 → canvas 压缩 → 写入指定槽位并激活 → 热生效。
+	 * 取消或解码失败返回 false（不改动任何状态）。
+	 */
+	async chooseCustomBg(slot: number): Promise<boolean> {
+		const dataUri = await this.pickAndCompressCustomBg();
+		if (!dataUri) return false;
+		this.plugin.settings.customBgs[slot] = dataUri;
+		this.plugin.settings.customBgIdx = slot;
+		this.plugin.settings.theme = 'custom';
+		await this.plugin.saveSettings();
+		this.applyReaderStyles();
+		return true;
+	}
+
+	/** 删除指定槽位背景图；若删除的是激活槽则回退浅色主题（空位重新显示「+」） */
+	async deleteCustomBg(slot: number): Promise<void> {
+		this.plugin.settings.customBgs[slot] = '';
+		if (this.plugin.settings.theme === 'custom' && this.plugin.settings.customBgIdx === slot) {
+			this.plugin.settings.theme = 'light';
+		}
+		await this.plugin.saveSettings();
+		this.applyReaderStyles();
+	}
+
+	/** 唤起系统文件选择器，选中图片后压缩为 data URI；取消/失败返回 null */
+	private pickAndCompressCustomBg(): Promise<string | null> {
+		return new Promise((resolve) => {
+			const input = document.createElement('input');
+			input.type = 'file';
+			input.accept = 'image/*';
+			input.addEventListener('change', () => {
+				const file = input.files?.[0];
+				if (!file) {
+					resolve(null);
+					return;
+				}
+				this.compressCustomBg(file)
+					.then(resolve)
+					.catch((err) => {
+						console.warn('[FleurEpub] 背景图处理失败', err);
+						resolve(null);
+					});
+			});
+			// 用户在系统对话框点取消：部分平台不发 change，走 cancel（Chromium 支持）
+			input.addEventListener('cancel', () => resolve(null));
+			input.click();
+		});
+	}
+
+	/**
+	 * 背景图压缩：最长边压到 ≤1600px、JPEG 质量 0.8（典型纸张照片 → 100–300KB，
+	 * base64 后约 130–400KB，settings.json 可承受）。透明 PNG 先铺白底再画，
+	 * 避免透明区转 JPEG 变黑。结果超 800KB 时降档重试一次（0.7 倍尺寸 / 质量 0.7）。
+	 */
+	private async compressCustomBg(file: File): Promise<string> {
+		const url = URL.createObjectURL(file);
+		try {
+			const img = await new Promise<HTMLImageElement>((res, rej) => {
+				const im = new Image();
+				im.onload = () => res(im);
+				im.onerror = () => rej(new Error('图片解码失败'));
+				im.src = url;
+			});
+			const draw = (scale: number, quality: number): string => {
+				const w = Math.max(1, Math.round(img.naturalWidth * scale));
+				const h = Math.max(1, Math.round(img.naturalHeight * scale));
+				const canvas = document.createElement('canvas');
+				canvas.width = w;
+				canvas.height = h;
+				const ctx = canvas.getContext('2d');
+				if (!ctx) throw new Error('canvas 2d 上下文不可用');
+				ctx.fillStyle = '#fcfbf7';
+				ctx.fillRect(0, 0, w, h);
+				ctx.drawImage(img, 0, 0, w, h);
+				return canvas.toDataURL('image/jpeg', quality);
+			};
+			const maxEdge = 1600;
+			const first = draw(Math.min(1, maxEdge / Math.max(img.naturalWidth, img.naturalHeight)), 0.8);
+			if (first.length <= 800_000) return first;
+			return draw(Math.min(1, (maxEdge * 0.7) / Math.max(img.naturalWidth, img.naturalHeight)), 0.7);
+		} finally {
+			URL.revokeObjectURL(url);
+		}
+	}
+
 	/**
 	 * 默认正文字体：跟随 Obsidian 全局文本字体（body 上的 --font-text）。
 	 * 章节文档是独立 iframe，拿不到宿主 CSS 变量，故在宿主侧取值后写入注入样式。
@@ -1568,6 +1694,36 @@ export class EpubReaderView extends FileView {
 		const fontSize = s.fontSize;
 		const t = READER_THEMES[s.theme] ?? READER_THEMES.light;
 		const dark = s.theme === 'dark';
+		// 自定义背景图：theme = custom 且激活槽非空时铺图。图片挂 html::before
+		//（position: fixed 负 z-index 覆层）而非 body background-image——
+		// 滚动模式下 body 高度是整章内容高度，cover 会把图纵向拉长数倍屏高；
+		// fixed 覆层始终贴合 iframe 视口，翻页/滚动时背景不动（微信读书式）。
+		// 层级要点：html 设了背景色后 body 背景不再传播到画布，若 body 仍保留
+		// 背景色会盖住负 z 的 ::before（负 z 画在块背景之下），故 body 置透明，
+		// 底色兜底挪到 html。
+		// 尺寸用自然大小（background-size: auto）1:1 渲染：纸张颗粒按原始像素
+		// 呈现才像纸，cover 会把照片放大到视口、颗粒失真「不像纸」；不足处
+		// 由 repeat 平铺补齐（纹理类图片可平铺，接缝在细颗粒下不明显）。
+		const customBgUri = s.theme === 'custom' ? this.getCustomBg() : '';
+		const isCustomBg = !!customBgUri;
+		const bodyBgDecl = isCustomBg ? 'background: transparent !important;' : `background: ${t.bg} !important;`;
+		const customBgCss = isCustomBg
+			? `
+			html {
+				background: ${t.bg} !important;
+			}
+			html::before {
+				content: '';
+				position: fixed;
+				inset: 0;
+				z-index: -1;
+				pointer-events: none;
+				background-image: url("${customBgUri}");
+				background-size: auto;
+				background-repeat: repeat;
+			}
+`
+			: '';
 		const bodyFont = s.fontFamily || this.resolveDefaultFont();
 		// 跟随 Obsidian 时须把宿主 @font-face 一并注入，iframe 内才有字体本体可用
 		let fontFaces = s.fontFamily ? '' : this.collectFontFaceCss(bodyFont);
@@ -1612,6 +1768,7 @@ export class EpubReaderView extends FileView {
 		return `
 			${fontFaces}
 			${wwParaRule}
+			${customBgCss}
 			/* text-size-adjust:100% —— iOS WebKit 的文字自动膨胀（font boosting）只作用于
 			   部分布局形态：滚动模式整幅宽栏会被放大、翻页模式窄栏不会被放大，
 			   表现为两种阅读模式字号不一致。锁死 100% 后两模式严格同字号。 */
@@ -1623,7 +1780,7 @@ export class EpubReaderView extends FileView {
 				line-height: ${lh};
 				${sp.body}
 				color: ${t.text};
-				background: ${t.bg} !important;
+				${bodyBgDecl}
 				text-align: justify;
 				word-break: break-word;
 			}
@@ -2415,20 +2572,97 @@ export class EpubReaderView extends FileView {
 		if (!isMobileUI(this.plugin)) {
 			const themeRow = mkRow('背景');
 			themeRow.addClass('is-themes');
-			for (const [key, t] of Object.entries(READER_THEMES)) {
-				const sw = themeRow.createDiv('fleur-epub-appear-swatch');
-				sw.setAttribute('aria-label', t.label);
-				// 记 key：重置时按 key 找 active swatch（不依赖位置索引）
-				sw.dataset.theme = key;
-				sw.setCssStyles({ background: t.bg });
-				if (s.theme === key) sw.addClass('is-active');
-				sw.addEventListener('click', () => {
-					s.theme = key as ReaderTheme;
-					persist();
-					themeRow.findAll('.fleur-epub-appear-swatch').forEach((d) => d.removeClass('is-active'));
-					sw.addClass('is-active');
+			// 自定义 swatch：已上传 → data URI 缩略图铺满圆点 + 右上角删除角标；空槽 → 圆点「+」
+			const paintCustomSwatch = (sw: HTMLElement, slot: number) => {
+				const bg = this.getCustomBgAt(slot);
+				if (bg) {
+					sw.addClass('has-image');
+					sw.setCssProps({
+						backgroundImage: `url("${bg}")`,
+						backgroundSize: 'cover',
+						backgroundPosition: 'center',
+					});
+				} else {
+					sw.removeClass('has-image');
+					sw.setCssProps({ backgroundImage: '' });
+				}
+			};
+			// 选中态同步：普通主题按 key 匹配；自定义槽按「theme=custom 且槽位=激活槽」匹配
+			const syncActive = () => {
+				themeRow.findAll('.fleur-epub-appear-swatch').forEach((d) => {
+					d.removeClass('is-active');
+					const slot = d.dataset.customSlot;
+					if (d.dataset.theme === this.plugin.settings.theme
+						&& (slot === undefined || Number(slot) === this.plugin.settings.customBgIdx)) {
+						d.addClass('is-active');
+					}
 				});
-			}
+			};
+			// 整行重建：自定义区是紧凑布局——已上传槽位靠左按序排，空位「+」固定最右
+			//（两槽全满没有「+」；删一个后「+」回到最右）。上传/删除会改变槽位排布，
+			// 类名级同步不够，须整体重画。
+			const buildThemeSwatches = () => {
+				themeRow.empty();
+				for (const [key, t] of Object.entries(READER_THEMES)) {
+					if (key === 'custom') continue;
+					const sw = themeRow.createDiv('fleur-epub-appear-swatch');
+					sw.setAttribute('aria-label', t.label);
+					// 记 key：重置时按 key 找 active swatch（不依赖位置索引）
+					sw.dataset.theme = key;
+					sw.setCssStyles({ background: t.bg });
+					sw.addEventListener('click', () => {
+						s.theme = key as ReaderTheme;
+						persist();
+						syncActive();
+					});
+				}
+				const filledSlots = ([0, 1] as const).filter((i) => this.getCustomBgAt(i));
+				for (const slot of filledSlots) {
+					// 已上传槽：点击切换；激活槽再点一次重新选图换图；「×」/右键删除
+					const csw = themeRow.createDiv('fleur-epub-appear-swatch is-custom');
+					csw.setAttribute('aria-label', `自定义背景 ${slot + 1}`);
+					csw.dataset.theme = 'custom';
+					csw.dataset.customSlot = String(slot);
+					const del = csw.createSpan('fleur-epub-swatch-del');
+					del.innerHTML = CUSTOM_BG_DEL_SVG;
+					del.setAttribute('aria-label', `删除自定义背景 ${slot + 1}`);
+					paintCustomSwatch(csw, slot);
+					csw.addEventListener('click', () => {
+						if (s.theme === 'custom' && s.customBgIdx === slot) {
+							void this.chooseCustomBg(slot).then((ok) => {
+								if (ok) buildThemeSwatches();
+							});
+							return;
+						}
+						void this.activateCustomBg(slot).then(syncActive);
+					});
+					const doDelete = (ev: Event) => {
+						ev.preventDefault();
+						ev.stopPropagation();
+						if (!this.getCustomBgAt(slot)) return;
+						void this.deleteCustomBg(slot).then(buildThemeSwatches);
+					};
+					del.addEventListener('click', doDelete);
+					// 桌面右键 = 删除（与角标同效）
+					csw.addEventListener('contextmenu', doDelete);
+				}
+				if (filledSlots.length < 2) {
+					// 空位「+」：永远排最右，点击上传进第一个空槽（成功后整行重建，缩略图归位）
+					const plus = themeRow.createDiv('fleur-epub-appear-swatch is-custom');
+					plus.setAttribute('aria-label', '上传自定义背景');
+					plus.dataset.theme = 'custom';
+					const emptySlot = ([0, 1] as const).find((i) => !this.getCustomBgAt(i)) ?? 0;
+					plus.dataset.customSlot = String(emptySlot);
+					plus.createSpan('fleur-epub-swatch-icon').innerHTML = CUSTOM_BG_PLUS_SVG;
+					plus.addEventListener('click', () => {
+						void this.chooseCustomBg(emptySlot).then((ok) => {
+							if (ok) buildThemeSwatches();
+						});
+					});
+				}
+				syncActive();
+			};
+			buildThemeSwatches();
 		}
 
 		// ── 字体：预置 + 在线字体库 + 本机扫描 + 自定义输入 ──
@@ -3308,11 +3542,21 @@ export class EpubReaderView extends FileView {
 			// 序号的内联锚上（<a id="m1"></a> / <a id="note_1">[1]</a>），注释内容全在
 			// 其后的同一父块里（<p class="note">…）。提升到父块再判定与提取——否则
 			// 空锚的 elText 为空、被启发式判成「非脚注」而跳转（某古典小说即此形态）。
+			// KindleGen（z-lib/亚马逊转制）还有第三种：锚是注释 <p> 前面的**块级**空
+			// <span id>（与 p 是兄弟）——closest 找不到块、parentElement 是 body，
+			// 直接提升会把整章当目标，判定全盘失灵（某报刊即此形态）。
 			let target = el;
 			const elText0 = (target.textContent ?? '').trim();
 			if (elText0.length === 0 || (elText0.length <= 4 && /[\d*†‡§①-⑳]/.test(elText0))) {
-				const block = target.closest?.('p, li, dd, dt, blockquote') ?? target.parentElement;
+				let block: Element | null = target.closest?.('p, li, dd, dt, blockquote, aside') ?? null;
+				if (!block || /^body$|^html$/i.test(block.tagName)) block = this.nextBlockOf(target);
 				if (block && !/^h[1-6]$/i.test(block.tagName)) target = block;
+			}
+
+			// 方向判定：注释里的回链（→ 正文）不是注码，弹卡会把正文当注释内容弹出来
+			if (this.isBackReference(a, target)) {
+				trace(`${href} → jump（回链）`);
+				return void view.goTo(href);
 			}
 
 			// 分级识别脚注（标准标记 → class → 结构启发式）
@@ -3339,6 +3583,81 @@ export class EpubReaderView extends FileView {
 			trace(`${href} → jump（异常 ${err instanceof Error ? err.message : err}）`);
 			this.foliateView?.goTo(href);
 		}
+	}
+
+	/**
+	 * 回链（注释 → 正文）识别，用来给「点注脚却弹出原文」兜底。
+	 *
+	 * 注释块末尾常带返回引用（`<a href="#r2">[2]</a>` / `↩`）：它的引用文本同样是注码形态，
+	 * 而目标（正文段落）又常常很短——结构启发式会把这条回链当成注码，把正文原文当脚注弹出来。
+	 * 三条判据区分方向：
+	 *   ① 链接本身落在目标块内部（注释内锚点，弹卡只会弹自己）；
+	 *   ② 链接位于脚注/尾注容器里（aside、epub:type=footnote…）；
+	 *   ③ 互指：链接自身没有 id（回链的典型形态）而它所在块被目标块里的链接指回来。
+	 * 命中一律走 goTo，等于回到「跳转到注解位置」的旧行为，不会误导。
+	 */
+	private isBackReference(a: HTMLElement | null | undefined, target: Element): boolean {
+		if (!a) return false;
+		if (target.contains(a)) return true;
+		if (this.inNoteContainer(a)) return true;
+		// 注码自身通常带 id（目标里的回链指向它），所以只对「无 id 的链接」做互指反查，
+		// 避免把正常的注码当成回链。
+		if (a.id) return false;
+		const host = a.closest?.('[id]') as HTMLElement | null;
+		const refId = host?.id ?? '';
+		if (!refId) return false;
+		try {
+			return !!target.querySelector(`a[href="#${CSS.escape(refId)}"]`);
+		} catch {
+			return false;
+		}
+	}
+
+	/** 元素是否位于脚注/尾注容器内（aside 或 note 系列标记，或 KindleGen 注释块）。 */
+	private inNoteContainer(el: Element | null | undefined): boolean {
+		for (let cur: Element | null = el ?? null; cur; cur = cur.parentElement) {
+			const tag = cur.tagName?.toLowerCase() ?? '';
+			if (tag === 'body') return false;
+			if (tag === 'aside') return true;
+			if (this.isKindleNoteBlock(cur)) return true;
+			const mark = `${cur.getAttribute?.('epub:type') ?? ''} ${cur.getAttribute?.('role') ?? ''}`;
+			if (/footnote|endnote|sidenote|\bnote\b/i.test(mark)) return true;
+			const cls = cur.getAttribute?.('class') ?? '';
+			if (/(^|[\s_-])(footnote|endnote|sidenote|fnote|annotation)/i.test(cls)) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * KindleGen 注释块识别（无任何 epub 标记的 z-lib / 亚马逊转制书）：
+	 *
+	 *   <span id="fileposY"></span> <p><a href="…#fileposX">[5]</a> 注释文字…</p>
+	 *
+	 * 特征有三：块自身无 id/标记；紧邻前兄弟是一个**空的块级锚**（span/a[id]，
+	 * 注码跳到这里）；块内第一个元素是短注码形态的回链。正文锚则是长在段落
+	 * 内部的行内 span（<p>…<span id="fileposX"></span><sup><a>[5]</a></sup>…</p>），
+	 * 不会命中「块级前锚 + 块首注码」的组合，所以方向不会判反。
+	 */
+	private isKindleNoteBlock(block: Element | null | undefined): boolean {
+		if (!block || !/^(p|li|dd|dt|blockquote)$/i.test(block.tagName ?? '')) return false;
+		const prev = block.previousElementSibling;
+		if (!prev || !prev.id) return false;
+		if ((prev.textContent ?? '').trim() !== '') return false;
+		if (!/^(span|a)$/i.test(prev.tagName)) return false;
+		const first = block.firstElementChild;
+		if (!first || first.tagName?.toLowerCase() !== 'a') return false;
+		const t = (first.textContent ?? '').trim();
+		return t.length > 0 && t.length <= 8 && this.isMarkerOnlyText(t);
+	}
+
+	/** 从元素向后找第一个块级兄弟（KindleGen 的注释锚 → 注释块）。 */
+	private nextBlockOf(el: Element | null | undefined): Element | null {
+		let n: Element | null = el?.nextElementSibling ?? null;
+		while (n) {
+			if (/^(p|li|dd|dt|blockquote|aside)$/i.test(n.tagName)) return n;
+			n = n.nextElementSibling;
+		}
+		return null;
 	}
 
 	/** 分级识别脚注链接：
@@ -3368,13 +3687,19 @@ export class EpubReaderView extends FileView {
 
 	/** 纯序号形态：「(1)」「[2]」「*」「①」等——说明锚点落在词典 dt / 独立标记节点上 */
 	private isMarkerOnlyText(t: string): boolean {
-		return /^[([]?[0-9*†‡§①-⑳]{1,4}[)\].。]?$/.test(t.replace(/\s+/g, ''));
+		return /^[(（[]?[0-9*†‡§①-⑳]{1,4}[)）\].。]?$/.test(t.replace(/\s+/g, ''));
 	}
 
 	/** 提取脚注纯文本：按块级元素分段；剥掉回链小链接（↩ / 返回 / ↑ 等）避免噪声 */
 	private extractFootnoteText(el: Element, refText = ''): string {
 		const collect = (node: Element): string => {
 			const clone = node.cloneNode(true) as Element;
+			// KindleGen 形态：块首的回链（<p><a href=…>[1]</a> 注释…</p>）剥整条，
+			// 否则卡片正文以「[1] 」开头；普通链接保文字去壳，不丢内容
+			const first = clone.firstElementChild;
+			if (first?.tagName?.toLowerCase() === 'a' && this.isMarkerOnlyText(first.textContent ?? '')) {
+				first.remove();
+			}
 			clone.querySelectorAll('a[href]').forEach((x) => {
 				const t = (x.textContent ?? '').trim();
 				// 仅剥回链符号（↩ ↑ ← 返回 等）；普通链接（哪怕短）保文字去壳，不丢内容

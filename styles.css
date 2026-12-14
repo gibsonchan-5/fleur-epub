@@ -62,6 +62,16 @@
 	--fleur-epub-seg-bg: rgba(60, 90, 60, 0.11);
 	--fleur-epub-seg-active: #f2f7f0;
 }
+/* 自定义背景图：宿主侧派生自浅色（顶栏保持纯色，只有书内正文铺图） */
+.fleur-epub-root[data-reader-theme='custom'] {
+	--fleur-epub-bar-bg: #fffdf9;
+	--fleur-epub-text: #262421;
+	--fleur-epub-text-muted: #6b686a;
+	--fleur-epub-btn-hover: rgba(0, 0, 0, 0.055);
+	--fleur-epub-reader-bg: #fcfbf7;
+	--fleur-epub-seg-bg: rgba(0, 0, 0, 0.06);
+	--fleur-epub-seg-active: #fffdf9;
+}
 
 /* 顶栏：微信读书式极简——无边框、与纸面融合、悬浮感控件 */
 .fleur-epub-bar {
@@ -226,9 +236,11 @@
 	min-height: 26px;
 }
 .fleur-epub-appear-row.is-themes {
-	/* swatch 右侧成组、等间距排列（space-between 会随色板数量拉开不均） */
+	/* swatch 右侧成组、等间距排列（space-between 会随色板数量拉开不均）。
+	   间距 12：四主题 + 双自定义槽共 6 枚（6×26 + 5×12 = 216px），320px 面板
+	   减去标签后 228px 可用宽，16px 间距会溢出 → swatch 被 flex 压扁成椭圆。 */
 	justify-content: flex-end;
-	gap: 16px;
+	gap: 12px;
 	padding: 0 2px;
 }
 .fleur-epub-appear-row.is-reset {
@@ -252,6 +264,8 @@
 .fleur-epub-appear-swatch {
 	width: 26px;
 	height: 26px;
+	/* 行内空间不足时禁止被 flex 压扁（宽变高不变 → 圆变椭圆） */
+	flex-shrink: 0;
 	border-radius: 50%;
 	border: 1px solid var(--background-modifier-border);
 	cursor: pointer;
@@ -263,6 +277,49 @@
 }
 .fleur-epub-appear-swatch.is-active {
 	box-shadow: 0 0 0 2px var(--background-primary), 0 0 0 4px var(--interactive-accent);
+}
+/* 自定义背景 swatch：未上传时圆点居中「+」，已上传时缩略图铺满（图标隐藏） */
+.fleur-epub-appear-swatch.is-custom,
+body.fleur-epub-mobile .fleur-epub-sheet-theme-dot.is-custom {
+	position: relative;
+}
+.fleur-epub-appear-swatch.is-custom {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	color: var(--text-muted);
+}
+.fleur-epub-appear-swatch.is-custom .fleur-epub-swatch-icon {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	line-height: 0;
+}
+.fleur-epub-appear-swatch.is-custom.has-image .fleur-epub-swatch-icon {
+	display: none;
+}
+/* 删除角标：已上传槽位右上角的「×」（空槽隐藏）；桌面可右键等效删除 */
+.fleur-epub-swatch-del {
+	display: none;
+	position: absolute;
+	top: -4px;
+	right: -4px;
+	width: 14px;
+	height: 14px;
+	border-radius: 50%;
+	background: var(--background-primary);
+	border: 1px solid var(--background-modifier-border);
+	color: var(--text-muted);
+	align-items: center;
+	justify-content: center;
+	line-height: 0;
+	box-sizing: border-box;
+	cursor: pointer;
+	z-index: 1;
+}
+.fleur-epub-appear-swatch.is-custom.has-image .fleur-epub-swatch-del,
+body.fleur-epub-mobile .fleur-epub-sheet-theme-dot.is-custom.has-image .fleur-epub-swatch-del {
+	display: flex;
 }
 /* 字体下拉与扫描按钮 */
 .fleur-epub-appear-select {
@@ -753,6 +810,13 @@ body.fleur-epub-mobile .fleur-epub-annpop-input {
 .fleur-epub-annview-text {
 	white-space: pre-wrap;
 	word-break: break-word;
+}
+
+/* 批注文字用正文阅读字体并略放大：13px UI 字体下 “ ” 与 " 的形状太接近 */
+.fleur-epub-annpop-input,
+.fleur-epub-annview-text {
+	font-family: var(--font-text);
+	font-size: 15px;
 }
 
 /* ── 批注正文的富文本渲染（AI 批注为 Markdown）──
@@ -1631,7 +1695,9 @@ body.fleur-epub-mobile .fleur-epub-annquick-icon svg {
 	width: 100%;
 	min-height: 54px;
 	padding: 6px 8px;
-	font-size: 12px;
+	/* 与批注气泡/弹窗同口径的正文阅读字体；此处容器更窄，字号收到 13px */
+	font-family: var(--font-text);
+	font-size: 13px;
 	line-height: 1.5;
 	border: 1px solid var(--background-modifier-border);
 	border-radius: 6px;
@@ -2327,6 +2393,8 @@ body.fleur-epub-mobile .fleur-epub-sheet-theme {
 	flex-direction: column;
 	align-items: center;
 	gap: 8px;
+	/* 六枚并排（四主题 + 双自定义槽）：禁止 flex 压扁圆点 */
+	flex-shrink: 0;
 	cursor: pointer;
 	-webkit-tap-highlight-color: transparent;
 }
@@ -2334,12 +2402,29 @@ body.fleur-epub-mobile .fleur-epub-sheet-theme-dot {
 	width: 40px;
 	height: 40px;
 	border-radius: 50%;
+	flex-shrink: 0;
 	border: 1px solid var(--background-modifier-border);
 	box-sizing: border-box;
 	transition: box-shadow 0.12s ease;
 }
 body.fleur-epub-mobile .fleur-epub-sheet-theme.is-active .fleur-epub-sheet-theme-dot {
 	box-shadow: 0 0 0 2px var(--fleur-epub-bar-bg, var(--background-primary)), 0 0 0 4px var(--fleur-epub-accent, var(--interactive-accent));
+}
+/* 自定义背景圆点：未上传时居中「+」，已上传时缩略图铺满（图标隐藏） */
+body.fleur-epub-mobile .fleur-epub-sheet-theme-dot.is-custom {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	color: var(--text-muted);
+}
+body.fleur-epub-mobile .fleur-epub-sheet-theme-dot.is-custom .fleur-epub-swatch-icon {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	line-height: 0;
+}
+body.fleur-epub-mobile .fleur-epub-sheet-theme-dot.is-custom.has-image .fleur-epub-swatch-icon {
+	display: none;
 }
 body.fleur-epub-mobile .fleur-epub-sheet-theme-label {
 	font-size: 12px;
