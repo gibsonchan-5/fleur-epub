@@ -12,6 +12,7 @@ import { Overlayer } from '../vendor/foliate-js/overlayer.js';
 import { AIChatPanel } from './ai-chat-modal';
 import { exportAnnotationsToNote } from './annotation-export';
 import { cleanAnnotationText } from './text-utils';
+import { appendCustomBgDeleteIcon, appendCustomBgPlusIcon } from './custom-bg-icons';
 import { isMarkdownComment, renderAnnotationContent } from './annotation-render';
 import { TranslationEngine, findParagraphEl, collectParagraphs } from './translator';
 import type { ReaderTheme } from './settings';
@@ -132,14 +133,6 @@ export const READER_THEMES: Record<ReaderTheme, {
 		selection: 'rgba(90,140,200,.22)', codeBg: 'rgba(0,0,0,.05)', chrome: '#fffdf9',
 	},
 };
-
-/** 自定义背景 swatch 的「+」图标（未上传背景图时的占位提示） */
-const CUSTOM_BG_PLUS_SVG =
-	'<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>';
-
-/** 自定义背景 swatch 右上角的「×」删除角标 */
-const CUSTOM_BG_DEL_SVG =
-	'<svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
 
 /** 预置字体（macOS 系统自带为主，值为完整 CSS font-family 栈；'' = 跟随 Obsidian 全局文本字体） */
 const PRESET_FONTS: Array<{ label: string; stack: string }> = [
@@ -2631,7 +2624,7 @@ export class EpubReaderView extends FileView {
 					csw.dataset.theme = 'custom';
 					csw.dataset.customSlot = String(slot);
 					const del = csw.createSpan('fleur-epub-swatch-del');
-					del.innerHTML = CUSTOM_BG_DEL_SVG;
+					appendCustomBgDeleteIcon(del);
 					del.setAttribute('aria-label', `删除自定义背景 ${slot + 1}`);
 					paintCustomSwatch(csw, slot);
 					csw.addEventListener('click', () => {
@@ -2660,7 +2653,7 @@ export class EpubReaderView extends FileView {
 					plus.dataset.theme = 'custom';
 					const emptySlot = ([0, 1] as const).find((i) => !this.getCustomBgAt(i)) ?? 0;
 					plus.dataset.customSlot = String(emptySlot);
-					plus.createSpan('fleur-epub-swatch-icon').innerHTML = CUSTOM_BG_PLUS_SVG;
+					appendCustomBgPlusIcon(plus.createSpan('fleur-epub-swatch-icon'));
 					plus.addEventListener('click', () => {
 						void this.chooseCustomBg(emptySlot).then((ok) => {
 							if (ok) buildThemeSwatches();

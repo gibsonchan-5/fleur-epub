@@ -74,7 +74,7 @@ function createStopIcon(container: Node): void {
   createSvgEl(svg, 'rect', { x: '6', y: '6', width: '12', height: '12', rx: '1' });
 }
 
-/** 安全地将 HTML 字符串渲染到元素中（用 DOMParser 替代 innerHTML） */
+/** 安全地将 HTML 字符串渲染到元素中（用 DOMParser 解析后搬运节点，不使用危险的 HTML 注入赋值） */
 function safeSetHTML(el: HTMLElement, html: string): void {
   const doc = new DOMParser().parseFromString(html, 'text/html');
   el.empty();

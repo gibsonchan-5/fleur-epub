@@ -11,6 +11,7 @@ import type { EpubReaderView } from './reader-view';
 import type { ReaderTheme } from './settings';
 import { buildTTSPlayer } from './tts-player';
 import { cleanAnnotationText } from './text-utils';
+import { appendCustomBgDeleteIcon, appendCustomBgPlusIcon } from './custom-bg-icons';
 
 /** 底部工具栏条目（微信读书式五键：目录 · 批注 · 进度 · 背景 · 排版） */
 const TOOLBAR_ITEMS: Array<{ id: 'toc' | 'progress' | 'anns' | 'theme' | 'type'; icon: string; label: string }> = [
@@ -303,8 +304,7 @@ export class MobileChrome {
 					item.dataset.customSlot = String(slot);
 					const dot = item.createDiv('fleur-epub-sheet-theme-dot is-custom');
 					const del = dot.createSpan('fleur-epub-swatch-del');
-					del.innerHTML =
-						'<svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+					appendCustomBgDeleteIcon(del, 10, '2.6');
 					del.setAttribute('aria-label', `删除自定义背景 ${slot + 1}`);
 					paintCustomDot(dot, this.view.getCustomBgAt(slot));
 					item.createDiv('fleur-epub-sheet-theme-label').setText(`自定义 ${slot + 1}`);
@@ -331,8 +331,7 @@ export class MobileChrome {
 					const emptySlot = ([0, 1] as const).find((i) => !this.view.getCustomBgAt(i)) ?? 0;
 					const item = row.createDiv('fleur-epub-sheet-theme');
 					const dot = item.createDiv('fleur-epub-sheet-theme-dot is-custom');
-					dot.createSpan('fleur-epub-swatch-icon').innerHTML =
-						'<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>';
+					appendCustomBgPlusIcon(dot.createSpan('fleur-epub-swatch-icon'), 14, '2.2');
 					paintCustomDot(dot, '');
 					item.createDiv('fleur-epub-sheet-theme-label').setText('上传');
 					item.addEventListener('click', () => {
