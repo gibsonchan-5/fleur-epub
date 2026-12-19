@@ -142,8 +142,10 @@ export interface FleurEpubSettings {
 	underlineColor: string;
 	/** 划线（波浪线）默认颜色：hex 值（设置页调色盘）；旧版短暂存过颜色键，读取时兼容解析 */
 	wavyColor: string;
-	/** AI 浮窗位置记忆 */
+	/** AI 浮窗位置记忆（桌面端） */
 	aiPanelPos?: { left: number; top: number };
+	/** AI 浮窗位置记忆（移动端拖拽后的左上角与宽度；下次打开优先出现在该位置） */
+	aiPanelPosMobile?: { left: number; top: number; width?: number };
 	/** 批注编辑弹窗宽度记忆（h 已废弃：高度改为随内容自适应，按钮行永远可见） */
 	annPopSize?: { w: number; h: number };
 	/** 批注笔记导出文件夹（vault 内相对路径；'' = 根目录，默认 FleurEpub） */

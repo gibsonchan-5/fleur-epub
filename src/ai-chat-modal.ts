@@ -112,8 +112,13 @@ export class AIChatPanel {
   // ─── 移动端贴选区定位（AI 解释 / 翻译） ───
   /** 选区在宿主视口中的矩形（缺尺寸时按点锚处理） */
   private anchor: { x: number; y: number; width: number; height: number } | null = null;
+  /** 移动端由脚本接管浮层定位（贴选区或拖拽记忆位）；false = CSS 默认底部卡片 */
   private mobileAnchored = false;
   private anchorViewportCleanup: (() => void) | null = null;
+  /** 移动端自由位置（用户拖拽后 / 上次拖拽记忆）：优先于贴选区与底部卡片 */
+  private mobileFreePos: { left: number; top: number; width?: number } | null = null;
+  /** 移动端拖拽中的 window 监听清理函数 */
+  private mobileDragCleanup: (() => void) | null = null;
   private static getSavedPos(plugin: FleurEpubPlugin): { left: number; top: number } | null {
     try {
       const pos = plugin.settings.aiPanelPos;
@@ -129,6 +134,22 @@ export class AIChatPanel {
   private static savePos(plugin: FleurEpubPlugin, left: number, top: number) {
     try {
       plugin.settings.aiPanelPos = { left, top };
+      void plugin.saveSettings();
+    } catch { /* ignore */ }
+  }
+  /** 移动端拖拽位置记忆（与桌面 aiPanelPos 分开存储，互不影响） */
+  private static getSavedMobilePos(plugin: FleurEpubPlugin): { left: number; top: number; width?: number } | null {
+    try {
+      const pos = plugin.settings.aiPanelPosMobile;
+      if (!pos || !Number.isFinite(pos.left) || !Number.isFinite(pos.top)) return null;
+      const width = typeof pos.width === 'number' && Number.isFinite(pos.width) && pos.width > 0 ? pos.width : undefined;
+      return { left: pos.left, top: pos.top, width };
+    } catch { /* ignore */ }
+    return null;
+  }
+  private static saveMobilePos(plugin: FleurEpubPlugin, pos: { left: number; top: number; width?: number }) {
+    try {
+      plugin.settings.aiPanelPosMobile = pos;
       void plugin.saveSettings();
     } catch { /* ignore */ }
   }
@@ -187,9 +208,12 @@ export class AIChatPanel {
   close() {
     // 如果有正在进行的流式请求，先中断
     this.abortStream();
+    this.mobileDragCleanup?.();
+    this.mobileDragCleanup = null;
     this.unbindMobileAnchorLayout();
     this.anchor = null;
     this.mobileAnchored = false;
+    this.mobileFreePos = null;
     if (this.clickOutsideHandler) {
       document.removeEventListener('mousedown', this.clickOutsideHandler);
       this.clickOutsideHandler = null;
@@ -219,12 +243,22 @@ export class AIChatPanel {
     this.panelEl.addClass('fleur-ai-panel');
     const mobile = isMobileUI(this.plugin);
     if (mobile) this.panelEl.addClass('fleur-ai-panel--mobile');
-    // 选段触发的移动端面板（AI 解释 / 翻译 / 查词 AI 详解）贴着选区弹出；
-    // 工具栏「AI」自由问答没有选区锚点，仍走底部卡片形态（纯 CSS 定位）。
-    this.mobileAnchored = mobile && this.anchor !== null;
-    if (this.mobileAnchored) this.panelEl.addClass('fleur-ai-panel--anchored');
+    // 移动端定位优先级：上次拖拽记忆 > 贴选区（AI 解释 / 翻译 / 查词 AI 详解）> 底部卡片（工具栏自由问答）。
+    // 有位置记忆或选区锚点时由脚本接管定位（--anchored 浮层形态）；否则保持纯 CSS 底部卡片。
+    this.mobileFreePos = null;
+    this.mobileAnchored = false;
+    if (mobile) {
+      const savedMobile = AIChatPanel.getSavedMobilePos(this.plugin);
+      if (savedMobile) {
+        this.mobileFreePos = savedMobile;
+        this.mobileAnchored = true;
+      } else if (this.anchor !== null) {
+        this.mobileAnchored = true;
+      }
+      if (this.mobileAnchored) this.panelEl.addClass('fleur-ai-panel--anchored');
+    }
 
-    // 定位：桌面 = 已保存位置 > 鼠标坐标 > CSS 默认；移动端贴选区由脚本计算（见 applyMobileAnchorLayout）
+    // 定位：桌面 = 已保存位置 > 鼠标坐标 > CSS 默认；移动端由脚本计算（见 applyMobilePanelLayout）
     if (!mobile) {
       const saved = AIChatPanel.getSavedPos(this.plugin);
       if (saved) {
@@ -250,11 +284,19 @@ export class AIChatPanel {
     };
     window.setTimeout(() => document.addEventListener('mousedown', this.clickOutsideHandler!), 50);
 
-    // ─ 标题栏（拖拽手柄） ──
+    // ─ 标题栏（桌面：整条标题栏拖拽；移动端：顶部隐藏手柄拖拽） ──
     const header = this.panelEl.createDiv();
     header.addClass('fleur-ai-header');
-    // 拖拽仅桌面；移动端以展开/收起替代拖拽
     if (!mobile) header.addEventListener('mousedown', (e) => this.onDragStart(e));
+
+    // 移动端顶部隐藏拖拽手柄：透明覆盖标题栏左侧（避开右侧展开/关闭按钮），
+    // 按住拖动即可移动面板；松手后位置写入 aiPanelPosMobile，下次直接出现在该位置。
+    if (mobile) {
+      const dragHandle = header.createDiv();
+      dragHandle.addClass('fleur-ai-drag-handle');
+      dragHandle.setAttribute('aria-hidden', 'true');
+      dragHandle.addEventListener('pointerdown', (e) => this.onMobileDragStart(e));
+    }
 
     const title = header.createSpan();
     title.addClass('fleur-ai-title');
@@ -276,7 +318,8 @@ export class AIChatPanel {
         if (expanded) createExpandIcon(expandBtn);
         else createCollapseIcon(expandBtn);
         // 贴选区形态：展开/收起只改高度上限，面板朝远离选区的方向伸缩
-        if (this.mobileAnchored) this.applyMobileAnchorLayout();
+        // 贴选区 / 自由拖拽位：展开/收起只改高度上限，面板保持原锚点或拖拽位置
+        if (this.mobileAnchored) this.applyMobilePanelLayout();
       });
     }
 
@@ -323,8 +366,8 @@ export class AIChatPanel {
 
   /** 绑定视口变化：旋转屏幕 / 软键盘弹起时重新夹取位置，避免面板跑出屏幕 */
   private bindMobileAnchorLayout() {
-    this.applyMobileAnchorLayout();
-    const relayout = () => this.applyMobileAnchorLayout();
+    this.applyMobilePanelLayout();
+    const relayout = () => this.applyMobilePanelLayout();
     window.addEventListener('resize', relayout);
     window.addEventListener('orientationchange', relayout);
     window.visualViewport?.addEventListener('resize', relayout);
@@ -335,22 +378,28 @@ export class AIChatPanel {
     };
   }
 
+  /** 拖拽开始时若此前没有绑定视口监听（如底部卡片形态），按需补上 */
+  private ensureMobileLayoutBinding() {
+    if (!this.anchorViewportCleanup) this.bindMobileAnchorLayout();
+  }
+
   private unbindMobileAnchorLayout() {
     this.anchorViewportCleanup?.();
     this.anchorViewportCleanup = null;
   }
 
   /**
-   * 面板贴着选区摆放：优先选区下方，下方不够一个可读卡片就换上方
-   * （两侧都不够时取空间大的一侧），横向以选区中心对齐并夹在视口内。
-   * 高度上限按所在侧可用空间收窄；放在上方时以 bottom 定位，展开时向上长，
-   * 放在下方时以 top 定位，展开时向下长——始终不压住选中文字。
-   * 两侧都挤不下（极端小视口，或视口变化后选区已在屏幕外）时退回底部卡片形态。
+   * 移动端面板定位总入口（贴选区 / 拖拽记忆自由位二选一）：
+   * - 有 mobileFreePos（拖拽后或上次记忆）→ 按自由位摆放，夹进视口；
+   * - 否则按选区锚点摆放：优先选区下方，下方不够一个可读卡片就换上方
+   *   （两侧都不够时取空间大的一侧），横向以选区中心对齐并夹在视口内。
+   *   高度上限按所在侧可用空间收窄；放在上方时以 bottom 定位，展开时向上长，
+   *   放在下方时以 top 定位，展开时向下长——始终不压住选中文字。
+   *   两侧都挤不下（极端小视口，或视口变化后选区已在屏幕外）时退回底部卡片形态。
    */
-  private applyMobileAnchorLayout() {
+  private applyMobilePanelLayout() {
     const el = this.panelEl;
-    const a = this.anchor;
-    if (!el || !a || !this.mobileAnchored) return;
+    if (!el || !this.mobileAnchored) return;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const cs = window.getComputedStyle(el);
@@ -364,6 +413,14 @@ export class AIChatPanel {
     const minSpace = 140;
     const topLimit = safeTop + margin;
     const bottomLimit = vh - safeBottom - margin;
+
+    if (this.mobileFreePos) {
+      this.applyMobileFreeLayout(el, vw, vh, topLimit, bottomLimit, safeLeft + margin, vw - safeRight - margin, minSpace);
+      return;
+    }
+
+    const a = this.anchor;
+    if (!a) return;
 
     const anchorInView = a.y + a.height > topLimit && a.y < bottomLimit;
     if (!anchorInView) {
@@ -407,12 +464,134 @@ export class AIChatPanel {
     });
   }
 
+  /**
+   * 自由位置（用户拖拽后 / 上次拖拽记忆）摆放：只夹取 left/top/width 到视口内，
+   * 高度上限按底部剩余空间收窄；面板保持 top 定位，展开时向下长。
+   */
+  private applyMobileFreeLayout(
+    el: HTMLElement,
+    vw: number,
+    vh: number,
+    topLimit: number,
+    bottomLimit: number,
+    leftMin: number,
+    rightLimit: number,
+    minSpace: number,
+  ) {
+    const pos = this.mobileFreePos;
+    if (!pos) return;
+    const expanded = el.hasClass('is-expanded');
+    const cap = expanded ? Math.min(vh * 0.78, 640) : vh * 0.46;
+    const maxWidth = Math.max(200, rightLimit - leftMin);
+    const fallbackW = el.offsetWidth || Math.min(392, vw - 16);
+    const requestedW = typeof pos.width === 'number' && Number.isFinite(pos.width) && pos.width > 0 ? pos.width : fallbackW;
+    const width = Math.max(Math.min(240, maxWidth), Math.min(requestedW, maxWidth));
+    const left = Math.max(leftMin, Math.min(pos.left, Math.max(leftMin, rightLimit - width)));
+    const rect = el.getBoundingClientRect();
+    const currentH = rect.height > 0 ? rect.height : 220;
+    // 尽量保持整张卡片在视口内；视口太矮时贴顶并交给 max-height 滚动
+    const topMax = Math.max(topLimit, bottomLimit - Math.max(minSpace, currentH));
+    const top = Math.max(topLimit, Math.min(pos.top, topMax));
+    const maxHeight = Math.max(minSpace, Math.min(cap, bottomLimit - top));
+    // 写回夹取后的值：拖拽落点与视口变化后的保存都以这份为准
+    this.mobileFreePos = { left, top, width };
+    el.setCssStyles({
+      left: `${Math.round(left)}px`,
+      right: 'auto',
+      top: `${Math.round(top)}px`,
+      bottom: 'auto',
+      width: `${Math.round(width)}px`,
+      maxHeight: `${Math.round(maxHeight)}px`,
+    });
+  }
+
   /** 退回底部卡片：清掉贴选区类与内联定位，交还给 CSS 默认规则 */
   private dockMobileBottom() {
     const el = this.panelEl;
     if (!el) return;
     el.removeClass('fleur-ai-panel--anchored');
     el.setCssStyles({ left: '', right: '', top: '', bottom: '', maxHeight: '' });
+  }
+
+  // ─── 移动端拖拽（顶部隐藏手柄） ───
+
+  /**
+   * 顶部隐藏手柄 pointerdown：按住并移动超过 4px 才进入拖拽（只是点一下不会改变定位/记忆）。
+   * 拖拽期间用 window pointermove/up/cancel 监听 + pointer capture，手指滑出面板/屏外仍可拖动；
+   * 松手后把位置与宽度写入 aiPanelPosMobile（settings），下次打开优先按该位置显示。
+   */
+  private onMobileDragStart(e: PointerEvent) {
+    const handle = e.currentTarget as HTMLElement | null;
+    const el = this.panelEl;
+    if (!handle || !el) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    // 同一时刻只保留一套拖拽监听
+    this.mobileDragCleanup?.();
+    this.mobileDragCleanup = null;
+
+    const startRect = el.getBoundingClientRect();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const offsetX = startX - startRect.left;
+    const offsetY = startY - startRect.top;
+    const pointerId = e.pointerId;
+    let moved = false;
+    try { handle.setPointerCapture(pointerId); } catch { /* 忽略：window 监听已兜底 */ }
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const elNow = this.panelEl;
+      if (!elNow) return;
+      if (!moved) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 4) return;
+        moved = true;
+        // 从贴选区 / 底部卡片切换为自由浮层：按当前实际矩形固定，避免起手跳动
+        this.mobileAnchored = true;
+        elNow.addClass('fleur-ai-panel--anchored');
+        this.mobileFreePos = { left: startRect.left, top: startRect.top, width: startRect.width };
+        this.ensureMobileLayoutBinding();
+      }
+      ev.preventDefault();
+      const cs = window.getComputedStyle(elNow);
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const margin = 8;
+      const leftMin = this.readCssPx(cs, '--fleur-ai-safe-left') + margin;
+      const rightLimit = vw - this.readCssPx(cs, '--fleur-ai-safe-right') - margin;
+      const topLimit = this.readCssPx(cs, '--fleur-ai-safe-top') + margin;
+      const bottomLimit = vh - this.readCssPx(cs, '--fleur-ai-safe-bottom') - margin;
+      const width = startRect.width;
+      const height = elNow.getBoundingClientRect().height || startRect.height;
+      const left = Math.max(leftMin, Math.min(ev.clientX - offsetX, Math.max(leftMin, rightLimit - width)));
+      const topMax = Math.max(topLimit, bottomLimit - Math.max(140, height));
+      const top = Math.max(topLimit, Math.min(ev.clientY - offsetY, topMax));
+      this.mobileFreePos = { left, top, width };
+      this.applyMobilePanelLayout();
+    };
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onEnd, true);
+      window.removeEventListener('pointercancel', onEnd, true);
+      try { handle.releasePointerCapture(pointerId); } catch { /* 忽略 */ }
+      this.mobileDragCleanup = null;
+    };
+    const onEnd = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+      if (moved && this.mobileFreePos) {
+        AIChatPanel.saveMobilePos(this.plugin, {
+          left: Math.round(this.mobileFreePos.left),
+          top: Math.round(this.mobileFreePos.top),
+          width: Math.round(this.mobileFreePos.width ?? startRect.width),
+        });
+      }
+    };
+    this.mobileDragCleanup = cleanup;
+    window.addEventListener('pointermove', onMove, { passive: false, capture: true });
+    window.addEventListener('pointerup', onEnd, true);
+    window.addEventListener('pointercancel', onEnd, true);
   }
 
   private readCssPx(cs: CSSStyleDeclaration, prop: string): number {

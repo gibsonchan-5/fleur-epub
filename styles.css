@@ -1157,6 +1157,7 @@ body.fleur-epub-mobile .fleur-epub-annquick-icon svg {
 }
 
 .fleur-ai-header {
+  position: relative;
   padding: 13px 18px;
   border-bottom: 1px solid var(--background-modifier-border);
   display: flex;
@@ -1297,6 +1298,7 @@ body.fleur-epub-mobile .fleur-epub-annquick-icon svg {
 
 .fleur-ai-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   margin-top: 12px;
   padding-top: 10px;
@@ -2605,7 +2607,8 @@ body.fleur-epub-mobile .fleur-ai-panel--mobile.fleur-ai-panel--anchored {
 	right: auto;
 	top: 8px;
 	bottom: auto;
-	width: min(360px, calc(100vw - 16px));
+	/* 略宽于旧版 360px：让底部四枚操作胶囊（重新生成/复制/写入批注/保存笔记）有足够横向空间 */
+	width: min(392px, calc(100vw - 16px));
 	max-width: calc(100vw - 16px);
 	height: auto;
 	max-height: 46vh;
@@ -2627,7 +2630,40 @@ body.fleur-epub-mobile .fleur-ai-panel--mobile .fleur-ai-input {
 	font-size: 16px;
 }
 body.fleur-epub-mobile .fleur-ai-panel--mobile .fleur-ai-header {
+	/* 标题靠左、展开/关闭按钮收拢到右侧，给顶部隐藏拖拽手柄留出稳定热区 */
+	justify-content: flex-start;
 	cursor: default;
+}
+body.fleur-epub-mobile .fleur-ai-panel--mobile .fleur-ai-expand-btn {
+	margin-left: auto;
+}
+body.fleur-epub-mobile .fleur-ai-panel--mobile .fleur-ai-header button {
+	position: relative;
+	z-index: 4; /* 始终盖在拖拽手柄之上，避免按钮被手柄挡住 */
+}
+/* 顶部隐藏拖拽手柄（仅移动端）：透明覆盖标题栏左侧（避开右侧按钮区），按住拖动移动面板 */
+.fleur-ai-drag-handle {
+	display: none;
+}
+body.fleur-epub-mobile .fleur-ai-panel--mobile .fleur-ai-drag-handle {
+	display: block;
+	position: absolute;
+	top: 0;
+	left: 0;
+	right: 88px;
+	bottom: 0;
+	z-index: 3;
+	opacity: 0;
+	background: transparent;
+	touch-action: none;
+	cursor: grab;
+	user-select: none;
+	-webkit-user-select: none;
+	-webkit-touch-callout: none;
+	-webkit-tap-highlight-color: transparent;
+}
+body.fleur-epub-mobile .fleur-ai-panel--mobile .fleur-ai-drag-handle:active {
+	cursor: grabbing;
 }
 
 /* 展开/收起按钮（仅移动端卡片出现） */
@@ -2725,7 +2761,8 @@ body.fleur-epub-mobile .fleur-ai-action-btn svg {
 }
 /* 移动端胶囊：触控目标加大（微信读书式文字按钮）；选择器带 .fleur-ai-panel 压过 .is-tablet button 内边距 */
 body.fleur-epub-mobile .fleur-ai-panel .fleur-ai-action-chip {
-	padding: 6px 16px;
+	/* 12px 横向内边距（原 16px）：配合 392px 面板让四枚操作胶囊在手机上也能同行/整齐换行 */
+	padding: 6px 12px;
 	font-size: 14px;
 	min-height: 34px;
 }
