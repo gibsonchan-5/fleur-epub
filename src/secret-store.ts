@@ -120,14 +120,24 @@ export async function writeSecret(
 }
 
 export interface HydrateSecretsResult {
-  /** Whether the system keychain is usable on this build. */
-  available: boolean;
-  /** Backend actually in effect. */
-  backend: SecretBackend;
-  /** Fields that were still plain text and got moved into the keychain. */
-  migrated: SecretField[];
-  /** Fields that were restored from the keychain. */
-  hydrated: SecretField[];
+	/** Whether the system keychain is usable on this build. */
+	available: boolean;
+	/** Backend actually in effect. */
+	backend: SecretBackend;
+	/** Fields that were still plain text and got moved into the keychain. */
+	migrated: SecretField[];
+	/** Fields that were restored from the keychain. */
+	hydrated: SecretField[];
+	/** Plain-text fields that could not be moved into the keychain (will stay in data.json). */
+	failed: SecretField[];
+}
+
+/** 返回对象中仍以非空明文保存的密钥字段（用于回退明文时给出明确提示）。 */
+export function plaintextSecretFields(obj: Record<string, unknown>): SecretField[] {
+	return SECRET_FIELDS.filter((field) => {
+		const v = obj[field];
+		return typeof v === 'string' && v.length > 0;
+	});
 }
 
 /**
@@ -156,6 +166,7 @@ export async function hydrateSecrets(
   const keychainUsable = backend === 'system' && available;
   const migrated: SecretField[] = [];
   const hydrated: SecretField[] = [];
+  const failed: SecretField[] = [];
 
   for (const field of SECRET_FIELDS) {
     const id = SECRET_IDS[field];
@@ -175,12 +186,16 @@ export async function hydrateSecrets(
     if (!plain) continue;
 
     settings[field] = plain;
-    if (!keychainUsable) continue;
+    if (!keychainUsable) {
+      if (backend === 'system') failed.push(field); // 选择系统钥匙串但本机不可用：明文留存
+      continue;
+    }
 
     if (await writeSecret(app, id, plain)) migrated.push(field);
+    else failed.push(field);
   }
 
-  return { available, backend, migrated, hydrated };
+  return { available, backend, migrated, hydrated, failed };
 }
 
 /**

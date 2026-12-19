@@ -19,6 +19,8 @@ import {
 } from './tts-providers';
 import { getFleurDictBridge } from './dict-bridge';
 import { WordbookManagerModal } from './wordbook-manager-modal';
+import { DEEPSEEK_DEFAULT_MODEL, deepSeekThinkingParam } from './deepseek-model';
+import { checkAiRequestEndpoint, loadBoundAiKeyHost, saveBoundAiKeyHost, saveBoundTtsKeyHost, validateAiEndpoint } from './net-guard';
 
 /** 阅读背景主题：浅色 / 深色 / 暖黄 / 豆绿 / 自定义背景图（微信读书式四色 + 上传图） */
 export type ReaderTheme = 'light' | 'dark' | 'sepia' | 'green' | 'custom';
@@ -124,6 +126,8 @@ export interface FleurEpubSettings {
 	secretStorageMode: 'system' | 'vault';
 	baseUrl: string;
 	model: string;
+	/** DeepSeek 深度思考（默认关，优先速度与温度生效；仅官方 DeepSeek 端点下发 thinking 参数） */
+	deepseekThinking: boolean;
 	temperature: number;
 	promptPreset: PromptPresetKey;
 	/** 三个自定义提示词槽（对应 promptPreset 的 custom-1/2/3） */
@@ -242,7 +246,10 @@ export const DEFAULT_SETTINGS: FleurEpubSettings = {
 	wordbook: [],
 	wordwiseEnabled: false,
 	baseUrl: 'https://api.deepseek.com/v1',
-	model: 'deepseek-chat',
+	// deepseek-chat / deepseek-reasoner 已于 2026-07-24 停用（请求报 Model Not Exist）；
+	// 现行默认模型是 deepseek-flash（DeepSeek-V4.1-Flash），旧配置由 loadSettings 自动迁移
+	model: DEEPSEEK_DEFAULT_MODEL,
+	deepseekThinking: false,
 	temperature: 0.7,
 	promptPreset: 'default',
 	customPrompts: ['', '', ''],
@@ -579,7 +586,7 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 
 		// 预置提供商：默认 DeepSeek，覆盖国内主流大模型 + OpenAI 通用兜底
 		const PROVIDER_DEFAULTS: Record<string, { baseUrl: string; model: string }> = {
-			deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+			deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: DEEPSEEK_DEFAULT_MODEL },
 			zhipu: { baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4' },
 			moonshot: { baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
 			qwen: { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
@@ -607,6 +614,9 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 						if (defaults) {
 							this.plugin.settings.baseUrl = defaults.baseUrl;
 							this.plugin.settings.model = defaults.model;
+							// 用户主动切换提供商 → 把 API Key 绑定到新端点主机
+							const ep = validateAiEndpoint(defaults.baseUrl);
+							if (ep.ok) saveBoundAiKeyHost(ep.host);
 						}
 						await this.plugin.saveSettings();
 						this.display(); // 重渲染以同步 Base URL 与模型显示
@@ -667,6 +677,11 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 					.setValue(this.plugin.settings.apiKey)
 					.onChange(async (v) => {
 						this.plugin.settings.apiKey = v.trim();
+						// 用户主动填写 Key → 绑定当前端点主机（同步来的 baseUrl 无法自行改变绑定）
+						if (this.plugin.settings.apiKey) {
+							const ep = validateAiEndpoint(this.plugin.settings.baseUrl);
+							if (ep.ok) saveBoundAiKeyHost(ep.host);
+						}
 						await this.plugin.saveSettings();
 					});
 				text.inputEl.type = 'password';
@@ -675,23 +690,35 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('Base URL')
-			.setDesc('OpenAI 兼容接口地址（豆包填推理接入点对应的地址）')
-			.addText((text) =>
+			.setDesc('OpenAI 兼容接口地址（必须 https；本机 localhost 可用 http；地址与 API Key 主机绑定，防密钥被改道）')
+			.addText((text) => {
 				text
 					.setPlaceholder('https://api.deepseek.com/v1')
 					.setValue(this.plugin.settings.baseUrl)
 					.onChange(async (v) => {
-						this.plugin.settings.baseUrl = v.trim().replace(/\/+$/, '');
+						const ep = validateAiEndpoint(v);
+						if (!ep.ok) return; // 非法/非 https 值不落盘；失焦时提示并还原
+						this.plugin.settings.baseUrl = ep.url;
+						// 用户主动修改 Base URL → 视为确认新端点，更新主机绑定
+						saveBoundAiKeyHost(ep.host);
 						await this.plugin.saveSettings();
-					}),
-			);
+					});
+				text.inputEl.addEventListener('blur', () => {
+					// 必须校验输入框当前文本：非法输入不会落盘，settings.baseUrl 仍是旧值
+					const ep = validateAiEndpoint(text.inputEl.value);
+					if (!ep.ok) {
+						new Notice(`FleurEPUB：${ep.error}`);
+						text.setValue(this.plugin.settings.baseUrl);
+					}
+				});
+			});
 
 		new Setting(containerEl)
 			.setName('模型')
 			.setDesc('使用的 AI 模型（豆包填推理接入点 ID）')
 			.addText((text) =>
 				text
-					.setPlaceholder('deepseek-chat')
+					.setPlaceholder(DEEPSEEK_DEFAULT_MODEL)
 					.setValue(this.plugin.settings.model)
 					.onChange(async (v) => {
 						this.plugin.settings.model = v.trim();
@@ -701,7 +728,7 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('AI 温度')
-			.setDesc('控制输出的随机性。值越高（如 1.0）越多样，值越低（如 0.1）越保守')
+			.setDesc('控制输出的随机性。值越高（如 1.0）越多样，值越低（如 0.1）越保守；开启下方「深度思考」时该设置不生效')
 			.addSlider((slider) =>
 				slider
 					.setLimits(0, 1, 0.1)
@@ -709,6 +736,19 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 					.setDynamicTooltip()
 					.onChange(async (v) => {
 						this.plugin.settings.temperature = v;
+						await this.plugin.saveSettings();
+					}),
+			);
+
+		// DeepSeek 深度思考：官方 V4 系模型默认开启思考，会拖慢首字并让温度失效，这里默认关闭、留给用户自选
+		new Setting(containerEl)
+			.setName('深度思考（DeepSeek）')
+			.setDesc('默认关闭以保证回答速度。开启后 DeepSeek 官方模型（deepseek-flash / deepseek-v4-pro）会先思考再作答，内容更严谨，但首字更慢、消耗更多 token，且「AI 温度」不生效；仅对官方 DeepSeek 端点生效，其它提供商不受影响')
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.deepseekThinking === true)
+					.onChange(async (v) => {
+						this.plugin.settings.deepseekThinking = v;
 						await this.plugin.saveSettings();
 					}),
 			);
@@ -806,22 +846,43 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 		testSetting.setDesc('验证 API 配置是否正确');
 		testSetting.addButton((btn) => {
 			btn.setButtonText('测试').onClick(async () => {
+				const { baseUrl, apiKey, model, deepseekThinking } = this.plugin.settings;
+				// 与正文请求共用端点护栏（https + API Key 主机绑定），避免测试连接绕过校验
+				const endpoint = checkAiRequestEndpoint({
+					baseUrl,
+					apiKey,
+					boundHost: loadBoundAiKeyHost(),
+					requireBinding: this.plugin.secretBackend === 'system' && this.plugin.secretStorageAvailable,
+				});
+				if (!endpoint.ok) {
+					new Notice(`FleurEPUB：${endpoint.error}`, 5000);
+					btn.setButtonText('✗ 配置未通过');
+					btn.buttonEl.addClass('fleur-epub-setting-test-error');
+					window.setTimeout(() => {
+						btn.setButtonText('测试');
+						btn.buttonEl.removeClass('fleur-epub-setting-test-error');
+					}, 3000);
+					return;
+				}
 				btn.setButtonText('测试中...');
 				btn.setDisabled(true);
 				try {
-					const { baseUrl, apiKey, model } = this.plugin.settings;
+					// 与正文请求一致：DeepSeek 默认关闭思考模式，避免「测试连接」也卡在思考上
+					const payload: Record<string, unknown> = {
+						model,
+						messages: [{ role: 'user', content: 'hi' }],
+						max_tokens: 5,
+					};
+					const thinking = deepSeekThinkingParam(endpoint.url, model, deepseekThinking === true);
+					if (thinking) payload.thinking = thinking.thinking;
 					const response = await requestUrl({
-						url: `${baseUrl}/chat/completions`,
+						url: `${endpoint.url}/chat/completions`,
 						method: 'POST',
 						headers: {
 							'Content-Type': 'application/json',
 							Authorization: `Bearer ${apiKey}`,
 						},
-						body: JSON.stringify({
-							model,
-							messages: [{ role: 'user', content: 'hi' }],
-							max_tokens: 5,
-						}),
+						body: JSON.stringify(payload),
 					});
 					if (response.status >= 200 && response.status < 300) {
 						btn.setButtonText('✓ 连接成功');
@@ -1008,6 +1069,11 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 						.setValue(currentKey)
 						.onChange(async (v) => {
 							settings[field] = v.trim();
+							// 用户主动填写密钥 → 绑定该提供商当前接口地址的主机
+							if (v.trim()) {
+								const ep = validateAiEndpoint(providerConfig(settings, provider).baseUrl);
+								if (ep.ok) saveBoundTtsKeyHost(provider, ep.host);
+							}
 							await this.plugin.saveSettings();
 							refreshState();
 						});
@@ -1047,18 +1113,29 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 							: '请求自动拼到 /audio/speech';
 			new Setting(body)
 				.setName('接口地址')
-				.setDesc(`默认 ${preset.baseUrl}，${endpointHint}；使用自建代理时可改。`)
-				.addText((text) =>
+				.setDesc(`默认 ${preset.baseUrl}，${endpointHint}；使用自建代理时可改（必须 https，本机 localhost 例外）`)
+				.addText((text) => {
 					text
 						.setPlaceholder(preset.baseUrl)
 						.setValue(config.baseUrl)
 						.onChange(async (v) => {
-							setProviderConfig(settings, provider, {
-								baseUrl: v.trim().replace(/\/+$/, ''),
-							});
+							const raw = v.trim().replace(/\/+$/, '');
+							const ep = validateAiEndpoint(raw || preset.baseUrl);
+							if (!ep.ok) return; // 非 https / 非法值不落盘，失焦时提示并还原
+							setProviderConfig(settings, provider, { baseUrl: raw });
+							// 用户主动修改地址 → 视为确认新端点，更新该提供商的密钥主机绑定
+							saveBoundTtsKeyHost(provider, ep.host);
 							await this.plugin.saveSettings();
-						}),
-				);
+						});
+					text.inputEl.addEventListener('blur', () => {
+						const typed = text.inputEl.value.trim().replace(/\/+$/, '');
+						const ep = validateAiEndpoint(typed || preset.baseUrl);
+						if (!ep.ok) {
+							new Notice(`FleurEPUB：${ep.error}`);
+							text.setValue(providerConfig(settings, provider).baseUrl);
+						}
+					});
+				});
 
 			// 模型改为下拉：预设值来自官方文档，不再让用户凭记忆手填
 			new Setting(body)
@@ -1116,6 +1193,10 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 						.setValue(settings.ttsCustomApiKey)
 						.onChange(async (v) => {
 							settings.ttsCustomApiKey = v.trim();
+							if (v.trim()) {
+								const ep = validateAiEndpoint(providerConfig(settings, 'custom').baseUrl);
+								if (ep.ok) saveBoundTtsKeyHost('custom', ep.host);
+							}
 							await this.plugin.saveSettings();
 							const ready = Boolean(v.trim());
 							state.setText(ready ? '已配置' : '未配置');
@@ -1127,16 +1208,27 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 
 			new Setting(body)
 				.setName('接口地址')
-				.setDesc('Base URL，末尾不带斜杠')
-				.addText((text) =>
+				.setDesc('Base URL，末尾不带斜杠（必须 https，本机 localhost 例外）')
+				.addText((text) => {
 					text
 						.setPlaceholder('https://example.com/v1')
 						.setValue(customConfig.baseUrl)
 						.onChange(async (v) => {
-							settings.ttsOnlineBaseUrl = v.trim().replace(/\/+$/, '');
+							const raw = v.trim().replace(/\/+$/, '');
+							const ep = validateAiEndpoint(raw);
+							if (!ep.ok) return; // 自定义地址必填且必须 https（本机 localhost 例外）
+							settings.ttsOnlineBaseUrl = raw;
+							saveBoundTtsKeyHost('custom', ep.host);
 							await this.plugin.saveSettings();
-						}),
-				);
+						});
+					text.inputEl.addEventListener('blur', () => {
+						const ep = validateAiEndpoint(text.inputEl.value.trim());
+						if (!ep.ok) {
+							new Notice(`FleurEPUB：${ep.error}`);
+							text.setValue(providerConfig(settings, 'custom').baseUrl);
+						}
+					});
+				});
 
 			new Setting(body)
 				.setName('模型')
@@ -1196,6 +1288,7 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 								channel: config.channel,
 								voice: settings.ttsOnlineVoice,
 								lang: navigator.language,
+								requireKeyBinding: this.plugin.secretBackend === 'system' && this.plugin.secretStorageAvailable,
 							},
 							'这是一段试听语音，配置正常。',
 						);

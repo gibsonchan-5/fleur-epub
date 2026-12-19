@@ -6,7 +6,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { cleanAnnotationText, hasMarkdownSyntax, stripMarkdown } from '../src/text-utils.ts';
+import {
+	cleanAnnotationText,
+	escapeHtmlText,
+	hasMarkdownSyntax,
+	sanitizeExportFileName,
+	sanitizeVaultFolder,
+	stripMarkdown,
+} from '../src/text-utils.ts';
 
 /** 虚构样本（不取自任何真实笔记）：标题 + 加粗 + 引用 + 列表 + 表格 + 分割线 */
 const AI_COMMENT = [
@@ -65,4 +72,29 @@ test('stripMarkdown 把块级标记全部压平，不残留源码符号', () => 
 
 test('cleanAnnotationText 仍会去掉「批注：×××」标题行', () => {
 	assert.equal(cleanAnnotationText('**批注：示例释义**\n正文内容'), '正文内容');
+});
+
+test('escapeHtmlText：导出笔记前转义标签/属性/引号', () => {
+	const out = escapeHtmlText('<img src=x onerror="alert(1)"> & \'q\'');
+	assert.equal(out, '&lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; &#39;q&#39;');
+	assert.ok(!out.includes('<'));
+});
+
+test('sanitizeExportFileName：剥离路径穿越、控制字符与保留字符', () => {
+	assert.equal(sanitizeExportFileName('../../etc/passwd'), 'etc passwd');
+	assert.equal(sanitizeExportFileName('a/b\\c:d*e?f"g<h>i|j'), 'a b c d e f g h i j');
+	assert.equal(sanitizeExportFileName('  ..  '), '未命名');
+	assert.equal(sanitizeExportFileName(''), '未命名');
+	assert.equal(sanitizeExportFileName('书名\u0000\u001b\u202e - 批注笔记'), '书名 - 批注笔记');
+	assert.ok(sanitizeExportFileName('x'.repeat(200)).length <= 80);
+	assert.equal(sanitizeExportFileName('正常书名 - 批注笔记'), '正常书名 - 批注笔记');
+});
+
+test('sanitizeVaultFolder：只保留 vault 内相对路径段', () => {
+	assert.equal(sanitizeVaultFolder('FleurEpub/notes'), 'FleurEpub/notes');
+	assert.equal(sanitizeVaultFolder('../../outside'), 'outside');
+	assert.equal(sanitizeVaultFolder('/abs/path'), 'abs/path');
+	assert.equal(sanitizeVaultFolder('C:\\temp\\x'), 'temp/x');
+	assert.equal(sanitizeVaultFolder('a//./b/../c'), 'a/b/c');
+	assert.equal(sanitizeVaultFolder('  '), '');
 });

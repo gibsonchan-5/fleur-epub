@@ -117,7 +117,7 @@ export class CoverCache {
 			return info;
 		}
 	} catch (e) {
-		console.warn('[FleurEPUB] 读取封面缓存失败', file.path, e);
+		console.warn('[FleurEPUB] 读取封面缓存失败', e);
 	}
 
 	// ② 解析 EPUB：仅取 metadata 与封面图
@@ -139,7 +139,7 @@ export class CoverCache {
 			}
 		}
 	} catch (e) {
-		console.warn('[FleurEPUB] 解析封面失败', file.path, e);
+		console.warn('[FleurEPUB] 解析封面失败', e);
 	}
 
 	const info: BookCoverInfo = { url, title, author, fingerprint };

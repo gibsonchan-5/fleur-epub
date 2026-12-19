@@ -8,6 +8,7 @@
 // 移动端 WebView 也能直连第三方语音服务（与 AI 服务同一策略）。
 
 import { requestUrl } from 'obsidian';
+import { checkTtsRequestEndpoint, loadBoundTtsKeyHost } from './net-guard';
 import {
 	buildDoubaoRequest,
 	buildQwenRequest,
@@ -63,6 +64,8 @@ export interface OnlineTtsRequest {
 	lang?: string;
 	/** 豆包接入通道：标准语音 / 火山方舟 AgentPlan */
 	channel?: DoubaoChannel;
+	/** 主密钥存于系统钥匙串时，要求主机与端点绑定（调用方按密钥后端传入） */
+	requireKeyBinding?: boolean;
 }
 
 function detailOf(text: string): string {
@@ -96,6 +99,14 @@ export async function synthesizeOnline(req: OnlineTtsRequest, text: string): Pro
 		throw new Error('未配置腾讯云 SecretKey（访问管理里与 SecretId 配对的那把）');
 	}
 	if (!voice) throw new Error('未选择语音音色');
+	// 端点护栏：必须 https（本机 localhost 例外）；钥匙串模式下的密钥只发往本机确认过的提供商主机
+	const endpoint = checkTtsRequestEndpoint({
+		baseUrl: (req.baseUrl || '').trim() || (preset?.baseUrl ?? ''),
+		apiKey,
+		boundHost: loadBoundTtsKeyHost(provider),
+		requireBinding: req.requireKeyBinding === true,
+	});
+	if (!endpoint.ok) throw new Error(endpoint.error);
 
 	if (provider === 'doubao') return synthesizeDoubao(req, text, apiKey, voice);
 	if (provider === 'qwen') return synthesizeQwen(req, text, apiKey, voice);

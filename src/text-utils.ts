@@ -67,3 +67,41 @@ export function stripAnnotationHeader(s: string): string {
 export function cleanAnnotationText(s: string): string {
 	return stripAnnotationHeader(stripMarkdown(s));
 }
+
+/** HTML 文本转义：导出笔记里把选中文本等不可信内容拼进 HTML 标签前必须调用 */
+export function escapeHtmlText(s: string): string {
+	return String(s ?? '')
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&#39;');
+}
+
+/**
+ * 导出文件名清洗：去掉控制字符、零宽/双向控制符、路径分隔符与文件系统保留字符，
+ * 剥掉开头/结尾的点，限制长度；防止 `../`、`/` 或空名造成越界路径/写入失败。
+ */
+export function sanitizeExportFileName(name: string, fallback = '未命名'): string {
+	let s = String(name ?? '')
+		.replace(/[\u0000-\u001f\u007f-\u009f<>:"/\\|?*]/g, ' ')
+		.replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+		.replace(/\s+/g, ' ')
+		.replace(/^[. ]+/, '')
+		.replace(/[. ]+$/g, '')
+		.trim();
+	if (!s) s = fallback;
+	if (s.length > 80) s = s.slice(0, 80).trim();
+	if (!s || /^\.+$/.test(s)) s = fallback;
+	return s;
+}
+
+/** 导出文件夹清洗：只保留 vault 内相对路径段，丢弃 `.`/`..`/盘符/空段，杜绝路径穿越 */
+export function sanitizeVaultFolder(folder: string): string {
+	const raw = String(folder ?? '').replace(/\\/g, '/');
+	return raw
+		.split('/')
+		.map((p) => p.trim())
+		.filter((p) => p && p !== '.' && p !== '..' && !/^[a-zA-Z]:$/.test(p))
+		.join('/');
+}

@@ -3,6 +3,8 @@
  * SSE streaming 需要原生 fetch，无法使用 Obsidian 的 requestUrl
  */
 import type FleurEpubPlugin from './main';
+import { deepSeekThinkingParam } from './deepseek-model';
+import { checkAiRequestEndpoint, loadBoundAiKeyHost } from './net-guard';
 
 export class AIService {
   constructor(private plugin: FleurEpubPlugin) {}
@@ -14,14 +16,37 @@ export class AIService {
     onError?: (error: string) => void,
     signal?: AbortSignal
   ): Promise<void> {
-    const { apiKey, baseUrl, model, temperature } = this.plugin.settings;
+    const { apiKey, baseUrl, model, temperature, deepseekThinking } = this.plugin.settings;
 
     if (!apiKey) {
       onError?.('请先在设置中配置 API Key');
       return;
     }
 
-    const url = `${baseUrl}/chat/completions`;
+    // 端点护栏：必须 https（本机 localhost 例外）；钥匙串里的 Key 只发往本机确认绑定过的主机
+    const endpoint = checkAiRequestEndpoint({
+      baseUrl,
+      apiKey,
+      boundHost: loadBoundAiKeyHost(),
+      requireBinding: this.plugin.secretBackend === 'system' && this.plugin.secretStorageAvailable,
+    });
+    if (!endpoint.ok) {
+      onError?.(endpoint.error);
+      return;
+    }
+    const url = `${endpoint.url}/chat/completions`;
+
+    // DeepSeek 现役模型默认开启思考（先输出 reasoning_content、拖慢首字且温度失效）；
+    // 这里显式按设置下发 thinking：默认 disabled 保速度，用户在设置里开启「深度思考」才 enabled。
+    // 仅官方 DeepSeek 端点 + DeepSeek 模型才带该字段，其它兼容接口不受影响。
+    const payload: Record<string, unknown> = {
+      model,
+      messages,
+      stream: true,
+      temperature
+    };
+    const thinking = deepSeekThinkingParam(endpoint.url, model, deepseekThinking === true);
+    if (thinking) payload.thinking = thinking.thinking;
 
     try {
       // Obsidian's requestUrl does not support SSE streaming; native fetch is required.
@@ -33,12 +58,7 @@ export class AIService {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${apiKey}`
         },
-        body: JSON.stringify({
-          model,
-          messages,
-          stream: true,
-          temperature
-        }),
+        body: JSON.stringify(payload),
         signal
       });
 

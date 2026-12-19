@@ -56,14 +56,15 @@ Obsidian 的 EPUB 阅读插件，基于 foliate-js 渲染，延续 FleurPDF 的�
 
 > **Privacy note · 隐私说明** — FleurEPUB has no telemetry and no analytics. Network access happens only when you use a feature that needs it:
 >
-> - Dictionary lookup sends only the selected word to Youdao or dictionaryapi.dev.
-> - Paragraph translation sends the paragraph text to Microsoft's public translation endpoint.
-> - AI annotations and chat send the selected text and your prompt to the AI endpoint you configure.
+> - Dictionary lookup sends only the queried word to the chosen source (Youdao or dictionaryapi.dev). If that source returns no result, the word is automatically retried against the other source, so it may be sent to both.
+> - Paragraph translation sends the paragraph text to Microsoft's public translation endpoint; if you switch the translation engine to AI, the paragraph text is sent to the AI endpoint you configure instead.
+> - AI annotations, chat and AI-assisted translation send the selected or paragraph text and your prompts to the AI endpoint you configure.
 > - Cloud read-aloud sends the sentence being read to the TTS provider you select. System voices are handled by your operating system, not by the configured TTS provider.
-> - Font downloads fetch the chosen font file from that font's listed source.
-> - Markdown comments are rendered as rich text; a comment that embeds a remote image loads that image, exactly as the same Markdown would in a note.
+> - Font downloads fetch the chosen font file from that font's listed source (size and SHA-256 are verified before use).
+> - Markdown comments and AI answers are rendered as rich text; a comment or answer that embeds a remote image loads that image, exactly as the same Markdown would in a note.
+> - EPUB content is treated as untrusted: scripts, inline event handlers, `javascript:` URLs, remote resources and form actions inside books are stripped (including SVG chapters), and HTML/XHTML book documents run under a restrictive Content-Security-Policy. Clicking an external link inside a book may still open that destination in your browser.
 >
-> API keys are stored in the system keychain by default (Obsidian 1.11.4+). If you choose the `data.json` option, keys are stored in clear text and travel with your vault. Books, annotations and reading data stay in your vault. 无遥测上报；只有你主动使用对应功能时才会发起上述请求。密钥默认存入系统钥匙串；选择 `data.json` 时则为明文并随 vault 同步。
+> API keys are stored in the system keychain by default (Obsidian 1.11.4+). If the keychain is unavailable or a keychain write fails, the key is kept in `data.json` in clear text so it is not lost — the plugin shows an explicit warning when that happens. If you choose the `data.json` option, keys are stored in clear text and travel with your vault. The AI endpoint must use HTTPS (plain HTTP is allowed only for localhost); keys held in the system keychain are bound to the endpoint host you confirmed on this device, so a vault-synced Base URL change cannot silently redirect them. Books, annotations and reading data stay in your vault. 无遥测上报；只有你主动使用对应功能时才会发起上述请求。密钥默认存入系统钥匙串（Obsidian 1.11.4+）；钥匙串不可用或写入失败时会明确提示，并暂存 `data.json` 明文以免丢失。AI 接口必须使用 HTTPS（仅本机 localhost 可用 HTTP）；系统钥匙串里的密钥与本机确认过的端点主机绑定，随 vault 同步的 Base URL 被改动时不会把密钥发往新主机。
 
 ## Other features · 其他能力
 

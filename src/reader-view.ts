@@ -963,7 +963,7 @@ export class EpubReaderView extends FileView {
 			this.loadedPath = file.path;
 			this.plugin.events.trigger('fleur-epub:book-opened');
 			// console.debug：审核规则只允许 warn / error / debug（console.log 会被判为多余日志）
-			console.debug(`[FleurEPUB] 已打开：${file.basename}（指纹 ${this.fingerprint}）`);
+			console.debug(`[FleurEPUB] 已打开（指纹 ${this.fingerprint}）`);
 		} catch (err) {
 			console.error('[FleurEPUB] 打开 EPUB 失败', err);
 			// 移动端无控制台：直接浮出错误信息（诊断用）
@@ -1639,7 +1639,14 @@ export class EpubReaderView extends FileView {
 	 */
 	private extractImageSizeRules(cssText: string, doc: Document): string {
 		const DIM_PROP = /^\s*(?:max-|min-)?(?:width|height)\s*:|^\s*vertical-align\s*:/;
-		const hasDim = (body: string) => body.split(';').some((d) => DIM_PROP.test(d));
+		// 只保留尺寸/对齐声明本身：同规则块里的其它声明（background:url(...)、position 等）
+		// 可能触发外链请求或改变布局，一律不带走
+		const safeDecls = (body: string): string[] => body
+			.split(';')
+			.map((d) => d.trim())
+			.filter((d) => d.length > 0 && d.length <= 120 && DIM_PROP.test(d)
+				&& !/url\s*\(|expression\s*\(|@import|javascript:|[<>{}]/i.test(d));
+		const hasDim = (body: string) => safeDecls(body).length > 0;
 		const isMediaOnlySelector = (sel: string): boolean => {
 			try {
 				const els = doc.querySelectorAll(sel);
@@ -1678,7 +1685,7 @@ export class EpubReaderView extends FileView {
 				} else if (prelude.startsWith('@')) {
 					// @font-face / @keyframes 等：与图片尺寸无关，跳过
 				} else if (prelude && hasDim(block) && isMediaOnlySelector(prelude)) {
-					out.push(`${prelude}{${block.trim()}}`);
+					out.push(`${prelude}{${safeDecls(block).join(';')}}`);
 				}
 				i = depth === 0 ? j : src.length;
 			}
@@ -2402,7 +2409,7 @@ export class EpubReaderView extends FileView {
 			this.aiAnnotSeed = this.captureSelectionAnchor();
 			// 收起原选区：Android 上选区手柄由合成器绘制，会浮在面板之上（表现为面板里残留「划线文本」）
 			try { this.currentSelDoc?.getSelection()?.removeAllRanges(); } catch { /* 忽略 */ }
-			new AIChatPanel(this.plugin, this.selSnapshot, 'explain', (comment) => this.saveAIAnnotation(comment)).open(host.x, host.y);
+			new AIChatPanel(this.plugin, this.selSnapshot, 'explain', (comment) => this.saveAIAnnotation(comment)).open(host.x, host.y, anchorRect);
 		});
 		// ── 译（整合按钮）：单词/短语 → 查词；句子 → AI 翻译 ──
 		// 查词/翻译分流：FleurDict 在场走桥接（FleurDict 全功能）；不在场走内置管线
@@ -2419,7 +2426,7 @@ export class EpubReaderView extends FileView {
 			});
 		} else {
 			mkBtn('译', 'AI 翻译选中文本（窗内可对整句 AI 详解）', () => {
-				new AIChatPanel(this.plugin, this.selSnapshot, 'translate').open(host.x, host.y);
+				new AIChatPanel(this.plugin, this.selSnapshot, 'translate').open(host.x, host.y, anchorRect);
 			});
 		}
 
@@ -3923,7 +3930,7 @@ export class EpubReaderView extends FileView {
 		try {
 			await this.foliateView?.goTo(target);
 		} catch (err) {
-			console.warn('[FleurEPUB] 跳转失败', target, err);
+			console.warn('[FleurEPUB] 跳转失败', err);
 		}
 	}
 

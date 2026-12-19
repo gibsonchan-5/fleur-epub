@@ -108,6 +108,142 @@ const resolveURL = (url, relativeTo) => {
 
 const isExternal = uri => /^(?!blob)\w+:/i.test(uri)
 
+// FleurEPUB security patch: manifest media-types may carry parameters or odd casing
+const normalizeMediaType = raw => String(raw || '').split(';')[0].trim().toLowerCase()
+
+// ─── FleurEPUB security patch ───────────────────────────────────────────────
+// Book content is untrusted input: it is loaded into an iframe with
+// `allow-same-origin allow-scripts`, so a script inside an EPUB could reach
+// the host window. Sanitize every parsed HTML/XHTML/SVG content document before
+// it is serialized, and inject a restrictive CSP into (X)HTML documents:
+//   · drop active elements (script/iframe/object/embed/…) and <meta http-equiv>
+//   · drop inline event handlers, srcdoc, ping, target, style (style is
+//     rewritten by replaceCSS(); everything else is sanitized here)
+//   · anchors keep relative/http(s)/mailto/tel links, javascript:/data: removed
+//   · resource attributes only accept local, blob:, fragment or raster-data URLs
+//     (remote http(s) images/CSS/fonts are stripped → no silent tracking)
+const SANITIZE_DROP_ELEMENTS = new Set([
+    'script', 'noscript', 'iframe', 'frame', 'frameset', 'object', 'embed',
+    'applet', 'portal', 'base', 'template', 'isindex',
+    // SMIL can rewrite href/src after load (e.g. <set attributeName="href" to="https://…">)
+    'animate', 'animatecolor', 'animatemotion', 'animatetransform', 'set', 'handler',
+])
+const SANITIZE_RESOURCE_ATTRS = new Set([
+    'src', 'poster', 'data', 'background', 'srcset', 'imagesrcset', 'lowsrc', 'dynsrc',
+])
+const SANITIZE_URL_ATTRS = new Set([
+    'action', 'formaction', 'cite', 'longdesc', 'manifest', 'codebase', 'classid', 'archive',
+])
+const SANITIZE_LINK_HINT_RE = /(?:^|\s)(?:preload|prefetch|preconnect|dns-prefetch|prerender|modulepreload|import|manifest|next|prev)(?:\s|$)/
+const SANITIZE_CSS_URL_ATTRS = new Set([
+    'fill', 'stroke', 'filter', 'clip-path', 'mask', 'cursor', 'color-profile',
+    'marker-start', 'marker-mid', 'marker-end',
+])
+const SANITIZE_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i
+// Browsers ignore ASCII whitespace/control chars inside URLs ("java\tscript:");
+// backslashes are treated as slashes by special-scheme URL parsers → reject any URL using them.
+const compactUrl = raw => String(raw || '').replace(/[\u0000-\u0020\u007f]+/g, '')
+const isRelativeUrl = u => !SANITIZE_SCHEME_RE.test(u) && !/^\/\//.test(u) && !u.includes('\\')
+// Decode CSS escapes (\68 ttps://…, \000068ttps://…) before scheme checks, so escaped remote URLs
+// cannot slip through the url()/@import filters.
+const decodeCssEscapes = raw => String(raw || '').replace(/\\([0-9a-fA-F]{1,6})[\t\n\r\f ]?|\\([^\n\r\f0-9a-fA-F])/g, (_, hex, ch) => {
+    if (hex) {
+        const cp = parseInt(hex, 16)
+        try { return String.fromCodePoint(cp) } catch { return '' }
+    }
+    return ch || ''
+})
+const isSafeResourceUrl = raw => {
+    const u = compactUrl(raw)
+    if (!u) return false
+    if (isRelativeUrl(u)) return true
+    if (/^(?:blob:|#)/i.test(u)) return true
+    return /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif|x-icon);/i.test(u)
+}
+const isSafeNavUrl = raw => {
+    const u = compactUrl(raw)
+    if (!u) return true
+    if (isRelativeUrl(u)) return true
+    return /^(?:https?:|mailto:|tel:)/i.test(u)
+}
+const isSafeSrcset = value => {
+    const items = String(value || '').split(',')
+    let hasItem = false
+    for (const item of items) {
+        const url = item.trim().split(/\s+/)[0]
+        if (!url) continue
+        hasItem = true
+        if (!isSafeResourceUrl(url)) return false
+    }
+    return hasItem
+}
+const sanitizeBookDocument = doc => {
+    if (!doc?.documentElement) return
+    for (const el of Array.from(doc.querySelectorAll('*'))) {
+        const name = (el.localName || '').toLowerCase()
+        if (SANITIZE_DROP_ELEMENTS.has(name)) { el.remove(); continue }
+        if (name === 'meta' && el.hasAttribute('http-equiv')) { el.remove(); continue }
+        if (name === 'link' && SANITIZE_LINK_HINT_RE.test((el.getAttribute('rel') || '').toLowerCase())) {
+            el.remove(); continue
+        }
+        const isAnchor = name === 'a' || name === 'area'
+        for (const attr of Array.from(el.attributes)) {
+            const an = (attr.name || '').toLowerCase()
+            const ln = (attr.localName || '').toLowerCase()
+            if (an.startsWith('on') || an === 'srcdoc' || an === 'ping' || an === 'target' || an === 'xml:base') {
+                el.removeAttributeNode(attr); continue
+            }
+            if (an === 'style') continue // sanitized by replaceCSS()
+            if (SANITIZE_CSS_URL_ATTRS.has(an) && /url\s*\(/i.test(attr.value)) {
+                // SVG presentation attributes such as fill="url(https://…)" can fetch remote resources
+                const rewritten = attr.value.replace(/url\(\s*(['"]?)([^)'"\n]*?)\1\s*\)/gi,
+                    (m, _q, u) => isRemoteCssUrl(u) ? 'none' : m)
+                if (rewritten !== attr.value) el.setAttribute(attr.name, rewritten)
+                continue
+            }
+            if (SANITIZE_RESOURCE_ATTRS.has(an)) {
+                const ok = (an === 'srcset' || an === 'imagesrcset')
+                    ? isSafeSrcset(attr.value) : isSafeResourceUrl(attr.value)
+                if (!ok) el.removeAttributeNode(attr)
+                continue
+            }
+            if (an === 'href' || ln === 'href') {
+                const ok = isAnchor ? isSafeNavUrl(attr.value) : isSafeResourceUrl(attr.value)
+                if (!ok) el.removeAttributeNode(attr)
+                continue
+            }
+            if (SANITIZE_URL_ATTRS.has(an) && !isSafeResourceUrl(attr.value)) {
+                el.removeAttributeNode(attr)
+            }
+        }
+    }
+}
+const BOOK_CONTENT_CSP = "default-src 'none'; script-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; img-src data: blob:; media-src data: blob:; font-src data: blob:; style-src 'unsafe-inline' data: blob:"
+const hardenBookDocument = (doc, mediaType) => {
+    if (!doc?.documentElement || mediaType === MIME.SVG) return
+    const html = doc.documentElement
+    if ((html.localName || '').toLowerCase() !== 'html') return
+    const ns = html.namespaceURI || 'http://www.w3.org/1999/xhtml'
+    let head = doc.querySelector('head')
+    if (!head) {
+        head = doc.createElementNS(ns, 'head')
+        html.insertBefore(head, html.firstChild)
+    }
+    const meta = doc.createElementNS(ns, 'meta')
+    meta.setAttribute('http-equiv', 'Content-Security-Policy')
+    meta.setAttribute('content', BOOK_CONTENT_CSP)
+    head.insertBefore(meta, head.firstChild)
+}
+const isRemoteCssUrl = raw => {
+    const u = compactUrl(decodeCssEscapes(raw))
+    if (!u) return false
+    if (/^(?:blob:|data:)/i.test(u)) {
+        // data:image/svg+xml / text/html in CSS can embed active content → drop
+        return /^data:(?:image\/svg\+xml|text\/html|application\/xhtml)/i.test(u)
+    }
+    return SANITIZE_SCHEME_RE.test(u) || /^\/\//.test(u) || u.includes('\\')
+}
+
 // like `path.relative()` in Node.js
 const pathRelative = (from, to) => {
     if (!from) return to
@@ -762,9 +898,18 @@ class Loader {
     // load manifest item, recursively loading all resources as needed
     async loadItem(item, parents = []) {
         if (!item) return null
-        const { href, mediaType } = item
+        const { href } = item
+        const declaredType = normalizeMediaType(item.mediaType)
+        // FleurEPUB security patch: a spine document is rendered in an iframe regardless of
+        // its declared media-type. Lying/odd types (application/xml, text/xml, text/plain,
+        // image/png, parameterized/cased MIME, …) are treated as HTML so they are sanitized.
+        let mediaType = declaredType
+        if (item.spineDocument === true
+            && mediaType !== MIME.XHTML && mediaType !== MIME.HTML && mediaType !== MIME.SVG) {
+            mediaType = MIME.HTML
+        }
 
-        const isScript = MIME.JS.test(item.mediaType)
+        const isScript = MIME.JS.test(declaredType)
         const detail = { type: mediaType, isScript, allow: true}
         const event = new CustomEvent('load', { detail })
         this.eventTarget.dispatchEvent(event)
@@ -775,10 +920,12 @@ class Loader {
         if (this.#cache.has(href)) return this.ref(href, parent)
 
         const shouldReplace =
-            (isScript || [MIME.XHTML, MIME.HTML, MIME.CSS, MIME.SVG].includes(mediaType))
+            (isScript || [MIME.XHTML, MIME.HTML, MIME.CSS, MIME.SVG, MIME.XML, 'text/xml'].includes(mediaType))
             // prevent circular references
             && parents.every(p => p !== href)
-        if (shouldReplace) return this.loadReplaced(item, parents)
+        if (shouldReplace) {
+            return this.loadReplaced(mediaType === item.mediaType ? item : { ...item, mediaType }, parents)
+        }
         // NOTE: this can be replaced with `Promise.try()`
         const tryLoadBlob = Promise.resolve().then(() => this.loadBlob(href))
         return this.createURL(href, tryLoadBlob, mediaType, parent)
@@ -791,7 +938,9 @@ class Loader {
         return this.loadItem(item, parents.concat(base))
     }
     async loadReplaced(item, parents = []) {
-        const { href, mediaType } = item
+        const { href } = item
+        let mediaType = normalizeMediaType(item.mediaType)
+        if (mediaType === 'text/xml') mediaType = MIME.XML
         const parent = parents.at(-1)
         let str = ''
         try {
@@ -811,25 +960,32 @@ class Loader {
         // or text that just happen to be paths
 
         // parse and replace in HTML
-        if ([MIME.XHTML, MIME.HTML, MIME.SVG].includes(mediaType)) {
-            let doc = new DOMParser().parseFromString(str, mediaType)
-            // change to HTML if it's not valid XHTML
+        if ([MIME.XHTML, MIME.HTML, MIME.SVG, MIME.XML, 'text/xml'].includes(mediaType)) {
+            let doc = new DOMParser().parseFromString(str, mediaType === 'text/xml' ? MIME.XML : mediaType)
+            // change to HTML if it's not valid XHTML / XML
             if (mediaType === MIME.XHTML && (doc.querySelector('parsererror')
             || !doc.documentElement?.namespaceURI)) {
                 console.warn(doc.querySelector('parsererror')?.innerText ?? 'Invalid XHTML')
-                item.mediaType = MIME.HTML
-                doc = new DOMParser().parseFromString(str, item.mediaType)
+                mediaType = MIME.HTML
+                doc = new DOMParser().parseFromString(str, mediaType)
+            } else if ((mediaType === MIME.XML || mediaType === 'text/xml')
+                && doc.querySelector('parsererror')) {
+                mediaType = MIME.HTML
+                doc = new DOMParser().parseFromString(str, mediaType)
             }
+            // FleurEPUB security patch: strip active content / remote resources first,
+            // so the rewriting loops below never resurrect a remote URL.
+            sanitizeBookDocument(doc)
             // replace hrefs in XML processing instructions
             // this is mainly for SVGs that use xml-stylesheet
-            if ([MIME.XHTML, MIME.SVG].includes(item.mediaType)) {
+            if ([MIME.XHTML, MIME.SVG, MIME.XML].includes(mediaType)) {
                 let child = doc.firstChild
                 while (child instanceof ProcessingInstruction) {
                     if (child.data) {
                         const replacedData = await replaceSeries(child.data,
                             /(?:^|\s*)(href\s*=\s*['"])([^'"]*)(['"])/i,
                             (_, p1, p2, p3) => this.loadHref(p2, href, parents)
-                                .then(p2 => `${p1}${p2}${p3}`))
+                                .then(p2 => isSafeResourceUrl(p2) ? `${p1}${p2}${p3}` : ''))
                         child.replaceWith(doc.createProcessingInstruction(
                             child.target, replacedData))
                     }
@@ -858,9 +1014,11 @@ class Loader {
             for (const el of doc.querySelectorAll('[style]'))
                 el.setAttribute('style',
                     await this.replaceCSS(el.getAttribute('style'), href, parents))
-            // TODO: replace inline scripts? probably not worth the trouble
+            // hostile CSP: scripts/connects/frames/forms are impossible even if a
+            // vector above was missed; resources may only come from the book archive.
+            hardenBookDocument(doc, mediaType)
             const result = new XMLSerializer().serializeToString(doc)
-            return this.createURL(href, result, item.mediaType, parent)
+            return this.createURL(href, result, mediaType, parent)
         }
 
         const result = mediaType === MIME.CSS
@@ -871,13 +1029,30 @@ class Loader {
     async replaceCSS(str, href, parents = []) {
         const replacedUrls = await replaceSeries(str,
             /url\(\s*["']?([^'"\n]*?)\s*["']?\s*\)/gi,
-            (_, url) => this.loadHref(url, href, parents)
-                .then(url => `url("${url}")`))
+            (_, url) => {
+                if (isRemoteCssUrl(url)) return Promise.resolve('url("")')
+                return this.loadHref(url, href, parents)
+                    .then(url => isRemoteCssUrl(url) ? 'url("")' : `url("${url}")`)
+            })
         // apart from `url()`, strings can be used for `@import` (but why?!)
-        return replaceSeries(replacedUrls,
+        const replacedImports = await replaceSeries(replacedUrls,
             /@import\s*["']([^"'\n]*?)["']/gi,
-            (_, url) => this.loadHref(url, href, parents)
-                .then(url => `@import "${url}"`))
+            (_, url) => {
+                if (isRemoteCssUrl(url)) return Promise.resolve('')
+                return this.loadHref(url, href, parents)
+                    .then(url => isRemoteCssUrl(url) ? '' : `@import "${url}"`)
+            })
+        const cleanedImports = replacedImports.replace(/@import\s+url\(\s*["']{2}\s*\)[^;]*;?/gi, '')
+        // CSS image-set() accepts bare strings too (not only url()); strip remote candidates
+        return cleanedImports.replace(/((?:-webkit-)?image-set\s*\()([^)]*)\)/gi, (m, head, args) => {
+            const kept = args.split(',').map(part => part.trim()).filter(part => {
+                const mUrl = part.match(/^url\(\s*(['"]?)([^)'"\n]*?)\1\s*\)/i)
+                    || part.match(/^(['"])([^'"\n]*?)\1/)
+                if (!mUrl) return false
+                return !isRemoteCssUrl(mUrl[2])
+            })
+            return kept.length ? `${head}${kept.join(', ')})` : 'image-set("")'
+        })
     }
     // find & replace all possible relative paths for all assets without parsing
     replaceString(str, href, parents = []) {
@@ -983,6 +1158,9 @@ ${doc.querySelector('parsererror').innerText}`)
                 console.warn(`Could not find item with ID "${idref}" in manifest`)
                 return null
             }
+            // FleurEPUB security patch: spine documents are rendered in an iframe no matter
+            // what media-type the manifest claims; mark them so the loader always sanitizes.
+            item.spineDocument = true
             return {
                 id: item.href,
                 load: () => this.#loader.loadItem(item),

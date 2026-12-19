@@ -543,6 +543,8 @@ export class ReaderTTS {
 				// 语速由音频元素的 playbackRate 统一接管；合成时再传 speed
 				// 会变成「合成加速 × 播放加速」的双倍速，且预取缓存会旧档。
 				lang: this.lang,
+				// 钥匙串里的云语音密钥：仅发往本机主动确认过的主机（防同步配置改道），与 AI 端点同一策略
+				requireKeyBinding: this.view.plugin.secretBackend === 'system' && this.view.plugin.secretStorageAvailable,
 			},
 			item.text,
 		);

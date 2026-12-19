@@ -5,6 +5,8 @@ import { Events, Notice, Platform, Plugin, TFile, WorkspaceLeaf } from 'obsidian
 import { BookStore, computeFingerprint, isMainDataFileName, type BookData } from './store';
 import { CoverCache } from './cover-cache';
 import { DEFAULT_SETTINGS, FleurEpubSettingTab, type FleurEpubSettings } from './settings';
+import { migrateLegacyDeepSeekModel } from './deepseek-model';
+import { loadBoundAiKeyHost, saveBoundAiKeyHost, validateAiEndpoint, loadBoundTtsKeyHost, saveBoundTtsKeyHost } from './net-guard';
 import { getFleurDictBridge, queryMeaning, type FleurDictBridge } from './dict-bridge';
 import { EpubReaderView, VIEW_TYPE_EPUB } from './reader-view';
 import { ShelfView, VIEW_TYPE_SHELF } from './shelf-view';
@@ -16,17 +18,20 @@ import {
 	secretStorageAvailable,
 	migrateSecrets,
 	resolveBackend,
+	plaintextSecretFields,
 	type SecretBackend,
 } from './secret-store';
 import { applyMobileBodyClass, isMobileUI } from './platform';
 import { clearReaderFocus } from './focus';
 import { WordbookSync, type WordbookTombstone } from './wordbook-sync';
-import { TTS_PROVIDERS, normalizeVoiceId, setProviderConfig } from './tts-providers';
+import { TTS_PROVIDERS, normalizeVoiceId, providerConfig, setProviderConfig } from './tts-providers';
 
 export default class FleurEpubPlugin extends Plugin {
 	settings!: FleurEpubSettings;
 	/** 本机 Obsidian 是否支持官方 SecretStorage（系统钥匙串）。 */
 	secretStorageAvailable = false;
+	/** 明文回退提示每次会话只弹一次，避免保存时反复打扰 */
+	private plaintextSecretWarned = false;
 
 	/** 当前实际生效的密钥后端（system=钥匙串，vault=data.json 明文）。 */
 	get secretBackend(): SecretBackend {
@@ -237,7 +242,7 @@ export default class FleurEpubPlugin extends Plugin {
 		try {
 			if (!(await adapter.exists(oldDir))) return;
 			const copied = await this.copyMissingDir(oldDir, newDir);
-			console.debug('[FleurEPUB] 数据目录迁移完成', oldDir, '→', newDir, `共补充 ${copied} 个文件`);
+			console.debug(`[FleurEPUB] 数据目录迁移完成，共补充 ${copied} 个文件`);
 		} catch (e) {
 			// 迁移失败绝不阻塞启动：数据仍在旧目录，下次启动重试
 			console.warn('[FleurEPUB] 数据目录迁移失败（数据仍在原位置，将在下次启动重试）', e);
@@ -304,7 +309,7 @@ export default class FleurEpubPlugin extends Plugin {
 				if (!newFp || newFp === data.fingerprint) continue;
 				const target = `${dir}/${newFp}.json`;
 				if (await adapter.exists(target)) {
-					console.warn('[FleurEPUB] 指纹迁移：目标文件已存在，跳过', path, '→', target);
+					console.warn('[FleurEPUB] 指纹迁移：目标文件已存在，跳过');
 					continue;
 				}
 				data.fingerprint = newFp;
@@ -312,9 +317,9 @@ export default class FleurEpubPlugin extends Plugin {
 				await adapter.remove(path);
 				// console.debug：审核规则只允许 warn / error / debug（console.log 会被判为多余日志），
 				// 换级别不丢信息，仍可在开发者控制台看到。
-				console.debug('[FleurEPUB] 指纹迁移完成', path, '→', target);
+				console.debug('[FleurEPUB] 指纹迁移完成');
 			} catch (e) {
-				console.warn('[FleurEPUB] 指纹迁移失败', path, e);
+				console.warn('[FleurEPUB] 指纹迁移失败', e);
 			}
 		}
 	}
@@ -372,7 +377,7 @@ export default class FleurEpubPlugin extends Plugin {
 		} catch (e) {
 			// 移动端无法看控制台：错误浮出为 Notice（同时保留 console.error）
 			const msg = e instanceof Error ? `${e.message}` : String(e);
-			console.error('[FleurEPUB] 打开书籍失败', file.path, e);
+			console.error('[FleurEPUB] 打开书籍失败', e);
 			new Notice(`FleurEPUB 打开失败：${msg}`, 6000);
 		}
 	}
@@ -396,6 +401,9 @@ export default class FleurEpubPlugin extends Plugin {
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, raw ?? {});
 		// 纯白主题已下线（与浅色几乎无差异），旧配置自动回落浅色
 		if ((this.settings.theme as string) === 'white') this.settings.theme = 'light';
+		// DeepSeek 旧模型名（deepseek-chat / deepseek-reasoner）已停用：
+		// 官方端点下的老配置自动迁到现役默认模型 deepseek-flash，避免请求报 Model Not Exist
+		migrateLegacyDeepSeekModel(this.settings);
 		// 查词来源去掉「跟随 FleurDict」选项（有用户未安装 FleurDict），旧值 auto 迁移为 youdao
 		if ((this.settings.dictSource as string) === 'auto') this.settings.dictSource = 'youdao';
 		// 迁移旧版单自定义提示词（customPrompt: string）→ 三槽（customPrompts: string[]）
@@ -443,6 +451,12 @@ export default class FleurEpubPlugin extends Plugin {
 			raw,
 			this.secretBackend,
 		);
+		// 选择了系统钥匙串但本机不支持 / 迁移写入失败：密钥仍会明文留在 data.json，必须明确告知
+		const wantsKeychain = this.settings.secretStorageMode !== 'vault';
+		if (wantsKeychain && (!this.secretStorageAvailable || secretState.failed.length > 0)
+			&& plaintextSecretFields(this.settings as unknown as Record<string, unknown>).length > 0) {
+			this.warnPlaintextSecretFallback();
+		}
 		// 旧版只有一个在线语音密钥：迁到 OpenAI 字段（其余提供商不借用别人的密钥）。
 		if (!this.settings.ttsOpenaiApiKey && this.settings.ttsOnlineApiKey) {
 			this.settings.ttsOpenaiApiKey = this.settings.ttsOnlineApiKey;
@@ -475,22 +489,44 @@ export default class FleurEpubPlugin extends Plugin {
 				});
 			}
 		}
+		// API Key 主机绑定（设备本地 localStorage，不随 vault 同步）：首次运行时记录当前端点主机
+		if (!loadBoundAiKeyHost()) {
+			const ep = validateAiEndpoint(this.settings.baseUrl);
+			if (ep.ok) saveBoundAiKeyHost(ep.host);
+		}
+		for (const provider of Object.keys(TTS_PROVIDERS)) {
+			if (!loadBoundTtsKeyHost(provider)) {
+				const ep = validateAiEndpoint(providerConfig(this.settings, provider).baseUrl);
+				if (ep.ok) saveBoundTtsKeyHost(provider, ep.host);
+			}
+		}
 		if (secretState.migrated.length > 0) {
 			await this.saveSettings();
 			new Notice('FleurEPUB：API Key 已移入系统钥匙串，data.json 中不再保存明文');
 		}
 	}
 
+	/** 系统钥匙串不可用或写入失败导致密钥落回 data.json 明文时的显式警告（每次会话一次） */
+	private warnPlaintextSecretFallback(): void {
+		if (this.plaintextSecretWarned) return;
+		this.plaintextSecretWarned = true;
+		console.warn('[FleurEPUB] 系统钥匙串不可用或写入失败，密钥暂以明文保存在 data.json');
+		new Notice('FleurEPUB：系统钥匙串不可用或写入失败，API Key / 云语音密钥暂以明文保存在 data.json。请检查系统钥匙串权限，或在设置里确认是否接受明文存储。', 8000);
+	}
+
 	async saveSettings(): Promise<void> {
 		// 密钥只写系统钥匙串；写盘时从副本里抹掉（钥匙串不可用时保留明文，避免丢密钥）。
 		// data.json 模式下原样落盘——明文正是用户的选择。
-		await this.saveData(
-			await scrubSecretsForPersistence(
-				this.app,
-				this.settings as unknown as Record<string, unknown>,
-				this.secretBackend,
-			),
+		const persisted = await scrubSecretsForPersistence(
+			this.app,
+			this.settings as unknown as Record<string, unknown>,
+			this.secretBackend,
 		);
+		await this.saveData(persisted);
+		// 用户选的是系统钥匙串，但密钥最终仍以明文落盘（钥匙串不可用或写入失败）→ 立即提示，不静默
+		if (this.settings.secretStorageMode !== 'vault' && plaintextSecretFields(persisted).length > 0) {
+			this.warnPlaintextSecretFallback();
+		}
 	}
 
 	/**

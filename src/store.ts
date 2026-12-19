@@ -520,7 +520,7 @@ export class BookStore {
 			const raw = await this.app.vault.adapter.read(path);
 			return { ok: true, raw: raw ?? '' };
 		} catch (e) {
-			if (!isMissingFileError(e)) console.warn('[FleurEPUB] 读取数据文件失败', path, e);
+			if (!isMissingFileError(e)) console.warn('[FleurEPUB] 读取数据文件失败', e);
 			return { ok: false, reason: isMissingFileError(e) ? 'missing' : 'error', error: e };
 		}
 	}
@@ -593,7 +593,7 @@ export class BookStore {
 				await this.app.vault.adapter.write(path, payload);
 			});
 		} catch (e) {
-			console.warn('[FleurEPUB] 保存批注分片失败', path, e);
+			console.warn('[FleurEPUB] 保存批注分片失败', e);
 		}
 	}
 
@@ -853,9 +853,9 @@ export class BookStore {
 			this.corruptSeen.set(path, raw);
 		} catch (e) {
 			// 备份都失败就绝不能覆盖：否则损坏内容彻底没了
-			console.warn('[FleurEPUB] 备份损坏数据文件失败，本次放弃写入', backup, e);
+			console.warn('[FleurEPUB] 备份损坏数据文件失败，本次放弃写入', e);
 		}
-		console.warn('[FleurEPUB] 数据文件损坏，本次未覆盖，已另存备份', path, '→', backup);
+		console.warn('[FleurEPUB] 数据文件损坏，本次未覆盖，已另存备份');
 		return { kind: 'corrupt', backup };
 	}
 
@@ -881,7 +881,7 @@ export class BookStore {
 			this.lastWritten.set(path, payload);
 			return true;
 		} catch (e) {
-			console.warn('[FleurEPUB] 保存书籍数据失败', path, e);
+			console.warn('[FleurEPUB] 保存书籍数据失败', e);
 			return false;
 		}
 	}

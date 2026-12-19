@@ -7,6 +7,7 @@ import type FleurEpubPlugin from './main';
 import { AIService } from './ai-service';
 import { resolveSystemPrompt, resolveAskHint } from './ai-prompts';
 import { isMobileUI } from './platform';
+import { escapeHtmlText, sanitizeExportFileName, sanitizeVaultFolder } from './text-utils';
 
 /** 创建展开图标（收起态，向上展开为大对话视图） */
 function createExpandIcon(container: Node): void {
@@ -108,6 +109,11 @@ export class AIChatPanel {
 
   // ─── 位置记忆 ───
   private static readonly POS_KEY = 'fleur-epub-ai-panel-pos';
+  // ─── 移动端贴选区定位（AI 解释 / 翻译） ───
+  /** 选区在宿主视口中的矩形（缺尺寸时按点锚处理） */
+  private anchor: { x: number; y: number; width: number; height: number } | null = null;
+  private mobileAnchored = false;
+  private anchorViewportCleanup: (() => void) | null = null;
   private static getSavedPos(plugin: FleurEpubPlugin): { left: number; top: number } | null {
     try {
       const pos = plugin.settings.aiPanelPos;
@@ -135,8 +141,15 @@ export class AIChatPanel {
     private onSaveAnnotation?: (comment: string) => Promise<boolean>
   ) {}
 
-  open(anchorX?: number, anchorY?: number) {
+  /**
+   * @param anchorX / anchorY 选区（或点击点）在宿主视口中的左上角坐标
+   * @param anchorSize 选区尺寸：移动端据此把面板贴在选区上/下方并横向居中
+   */
+  open(anchorX?: number, anchorY?: number, anchorSize?: { width: number; height: number }) {
     if (this.panelEl) this.close();
+    this.anchor = anchorX !== undefined && anchorY !== undefined
+      ? { x: anchorX, y: anchorY, width: anchorSize?.width ?? 0, height: anchorSize?.height ?? 0 }
+      : null;
     this.buildPanel(anchorX, anchorY);
     window.requestAnimationFrame(() => {
       if (this.mode === 'ask') {
@@ -174,6 +187,9 @@ export class AIChatPanel {
   close() {
     // 如果有正在进行的流式请求，先中断
     this.abortStream();
+    this.unbindMobileAnchorLayout();
+    this.anchor = null;
+    this.mobileAnchored = false;
     if (this.clickOutsideHandler) {
       document.removeEventListener('mousedown', this.clickOutsideHandler);
       this.clickOutsideHandler = null;
@@ -203,8 +219,12 @@ export class AIChatPanel {
     this.panelEl.addClass('fleur-ai-panel');
     const mobile = isMobileUI(this.plugin);
     if (mobile) this.panelEl.addClass('fleur-ai-panel--mobile');
+    // 选段触发的移动端面板（AI 解释 / 翻译 / 查词 AI 详解）贴着选区弹出；
+    // 工具栏「AI」自由问答没有选区锚点，仍走底部卡片形态（纯 CSS 定位）。
+    this.mobileAnchored = mobile && this.anchor !== null;
+    if (this.mobileAnchored) this.panelEl.addClass('fleur-ai-panel--anchored');
 
-    // 定位：桌面 = 已保存位置 > 鼠标坐标 > CSS 默认；移动端 = 底部轻量卡片（纯 CSS 定位）
+    // 定位：桌面 = 已保存位置 > 鼠标坐标 > CSS 默认；移动端贴选区由脚本计算（见 applyMobileAnchorLayout）
     if (!mobile) {
       const saved = AIChatPanel.getSavedPos(this.plugin);
       if (saved) {
@@ -255,6 +275,8 @@ export class AIChatPanel {
         expandBtn.empty();
         if (expanded) createExpandIcon(expandBtn);
         else createCollapseIcon(expandBtn);
+        // 贴选区形态：展开/收起只改高度上限，面板朝远离选区的方向伸缩
+        if (this.mobileAnchored) this.applyMobileAnchorLayout();
       });
     }
 
@@ -287,10 +309,115 @@ export class AIChatPanel {
     this.sendBtn.addEventListener('click', () => this.onSendOrAbort());
 
     // ── 右下角尺寸调整手柄（仅桌面；移动端以展开/收起替代缩放） ──
-    if (mobile) return;
-    const resizeHandle = this.panelEl.createDiv();
-    resizeHandle.addClass('fleur-ai-resize-handle');
-    resizeHandle.addEventListener('mousedown', (e) => this.onResizeStart(e));
+    if (!mobile) {
+      const resizeHandle = this.panelEl.createDiv();
+      resizeHandle.addClass('fleur-ai-resize-handle');
+      resizeHandle.addEventListener('mousedown', (e) => this.onResizeStart(e));
+    }
+
+    // 贴选区形态：面板已建好（宽度由 CSS 确定），立刻落位并随视口变化重算
+    if (this.mobileAnchored) this.bindMobileAnchorLayout();
+  }
+
+  // ─── 移动端贴选区定位（AI 解释 / 翻译） ───
+
+  /** 绑定视口变化：旋转屏幕 / 软键盘弹起时重新夹取位置，避免面板跑出屏幕 */
+  private bindMobileAnchorLayout() {
+    this.applyMobileAnchorLayout();
+    const relayout = () => this.applyMobileAnchorLayout();
+    window.addEventListener('resize', relayout);
+    window.addEventListener('orientationchange', relayout);
+    window.visualViewport?.addEventListener('resize', relayout);
+    this.anchorViewportCleanup = () => {
+      window.removeEventListener('resize', relayout);
+      window.removeEventListener('orientationchange', relayout);
+      window.visualViewport?.removeEventListener('resize', relayout);
+    };
+  }
+
+  private unbindMobileAnchorLayout() {
+    this.anchorViewportCleanup?.();
+    this.anchorViewportCleanup = null;
+  }
+
+  /**
+   * 面板贴着选区摆放：优先选区下方，下方不够一个可读卡片就换上方
+   * （两侧都不够时取空间大的一侧），横向以选区中心对齐并夹在视口内。
+   * 高度上限按所在侧可用空间收窄；放在上方时以 bottom 定位，展开时向上长，
+   * 放在下方时以 top 定位，展开时向下长——始终不压住选中文字。
+   * 两侧都挤不下（极端小视口，或视口变化后选区已在屏幕外）时退回底部卡片形态。
+   */
+  private applyMobileAnchorLayout() {
+    const el = this.panelEl;
+    const a = this.anchor;
+    if (!el || !a || !this.mobileAnchored) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const cs = window.getComputedStyle(el);
+    const safeTop = this.readCssPx(cs, '--fleur-ai-safe-top');
+    const safeRight = this.readCssPx(cs, '--fleur-ai-safe-right');
+    const safeBottom = this.readCssPx(cs, '--fleur-ai-safe-bottom');
+    const safeLeft = this.readCssPx(cs, '--fleur-ai-safe-left');
+    const margin = 8;
+    const gap = 10;
+    // 低于这个高度卡片只剩标题栏，无法阅读：宁可退回底部抽屉
+    const minSpace = 140;
+    const topLimit = safeTop + margin;
+    const bottomLimit = vh - safeBottom - margin;
+
+    const anchorInView = a.y + a.height > topLimit && a.y < bottomLimit;
+    if (!anchorInView) {
+      this.dockMobileBottom();
+      return;
+    }
+
+    const belowTop = a.y + a.height + gap;
+    const aboveBottom = a.y - gap;
+    const spaceBelow = bottomLimit - belowTop;
+    const spaceAbove = aboveBottom - topLimit;
+    const expanded = el.hasClass('is-expanded');
+    const cap = expanded ? Math.min(vh * 0.78, 640) : vh * 0.46;
+    // 「够用」阈值：手机上约 280px，横屏/矮视口按 40% 视口高折算
+    const comfort = Math.min(280, vh * 0.4);
+    let placeBelow: boolean;
+    if (spaceBelow >= comfort) placeBelow = true;
+    else if (spaceAbove >= comfort) placeBelow = false;
+    else placeBelow = spaceBelow >= spaceAbove;
+    const space = placeBelow ? spaceBelow : spaceAbove;
+
+    if (space < minSpace) {
+      this.dockMobileBottom();
+      return;
+    }
+
+    el.addClass('fleur-ai-panel--anchored');
+    const panelWidth = el.offsetWidth;
+    const centered = a.x + a.width / 2 - panelWidth / 2;
+    const leftMin = safeLeft + margin;
+    const leftMax = Math.max(leftMin, vw - safeRight - margin - panelWidth);
+    const left = Math.max(leftMin, Math.min(centered, leftMax));
+    const maxHeight = Math.max(minSpace, Math.min(cap, space));
+
+    el.setCssStyles({
+      left: `${Math.round(left)}px`,
+      right: 'auto',
+      top: placeBelow ? `${Math.round(belowTop)}px` : 'auto',
+      bottom: placeBelow ? 'auto' : `${Math.round(vh - aboveBottom)}px`,
+      maxHeight: `${Math.round(maxHeight)}px`,
+    });
+  }
+
+  /** 退回底部卡片：清掉贴选区类与内联定位，交还给 CSS 默认规则 */
+  private dockMobileBottom() {
+    const el = this.panelEl;
+    if (!el) return;
+    el.removeClass('fleur-ai-panel--anchored');
+    el.setCssStyles({ left: '', right: '', top: '', bottom: '', maxHeight: '' });
+  }
+
+  private readCssPx(cs: CSSStyleDeclaration, prop: string): number {
+    const v = Number.parseFloat(cs.getPropertyValue(prop));
+    return Number.isFinite(v) ? v : 0;
   }
 
   // ─── 拖拽移动 ───
@@ -748,20 +875,20 @@ export class AIChatPanel {
     if (!file) { new Notice('请先打开 EPUB 文件'); return; }
 
     // 导出文件夹（设置项，默认 FleurEpub；'' = vault 根目录），与批注笔记导出一致
-    const folder = this.plugin.settings.noteFolder?.trim() || '';
+    const folder = sanitizeVaultFolder(this.plugin.settings.noteFolder ?? '');
     if (folder && !this.plugin.app.vault.getAbstractFileByPath(folder)) {
       await this.plugin.app.vault.createFolder(folder);
     }
 
-    // 每次保存生成唯一文件名（带时间戳），允许多次保存
+    // 每次保存生成唯一文件名（带时间戳），允许多次保存；文件名清洗防书名/控制字符造成路径异常
     const time = new Date().toLocaleString('zh-CN').replace(/[/: ]/g, '-').replace(/,/g, '');
-    const noteName = `${file.basename} AI笔记 ${time}`;
+    const noteName = sanitizeExportFileName(`${file.basename} AI笔记 ${time}`, 'AI笔记');
     const notePath = folder ? `${folder}/${noteName}.md` : `${noteName}.md`;
 
     const noteContent = `> 导出时间：${new Date().toLocaleString('zh-CN')}
 
 **选中文本**：
-> ${this.selectedText}
+> ${escapeHtmlText(this.selectedText)}
 
 **AI 回答**：
 

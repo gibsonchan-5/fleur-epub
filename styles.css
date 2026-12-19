@@ -1178,6 +1178,9 @@ body.fleur-epub-mobile .fleur-epub-annquick-icon svg {
 .fleur-ai-close-btn {
   width: 26px;
   height: 26px;
+  padding: 0;
+  box-sizing: border-box;
+  flex-shrink: 0;
   border: none;
   background: transparent;
   color: var(--text-muted);
@@ -1239,6 +1242,8 @@ body.fleur-epub-mobile .fleur-epub-annquick-icon svg {
 .fleur-ai-send-btn {
   width: 36px;
   height: 36px;
+  padding: 0;
+  box-sizing: border-box;
   border: none;
   background: var(--background-secondary);
   color: var(--text-normal);
@@ -2569,8 +2574,15 @@ body.fleur-epub-mobile .fleur-epub-mselbar .fleur-epub-selbar-btn:active {
 
 /* ── M4 面板移动化：AI 面板两级形态 ───────────────────────────────
    轻量卡片（默认）：底部贴边、限高 46vh，不打断阅读流；
-   is-expanded：升至大半屏多轮对话。拖拽与缩放在移动端禁用。 */
+   is-expanded：升至大半屏多轮对话。拖拽与缩放在移动端禁用。
+   --anchored（划词 AI 解释 / 翻译）：不再贴底，改为浮在选区旁的小卡片，
+   left/top/bottom/max-height 由 ai-chat-modal.ts 按选区与视口实时写入；
+   工具栏「AI」自由问答无选区锚点，仍走默认底部卡片。 */
 body.fleur-epub-mobile .fleur-ai-panel--mobile {
+	--fleur-ai-safe-top: env(safe-area-inset-top, 0px);
+	--fleur-ai-safe-right: env(safe-area-inset-right, 0px);
+	--fleur-ai-safe-bottom: env(safe-area-inset-bottom, 0px);
+	--fleur-ai-safe-left: env(safe-area-inset-left, 0px);
 	left: 10px;
 	right: 10px;
 	top: auto;
@@ -2585,6 +2597,22 @@ body.fleur-epub-mobile .fleur-ai-panel--mobile {
 	-webkit-tap-highlight-color: transparent;
 }
 body.fleur-epub-mobile .fleur-ai-panel--mobile.is-expanded {
+	max-height: min(78vh, 640px);
+}
+/* 贴选区形态：浮层卡片宽度（不再通栏），位置由脚本内联样式接管 */
+body.fleur-epub-mobile .fleur-ai-panel--mobile.fleur-ai-panel--anchored {
+	left: 8px;
+	right: auto;
+	top: 8px;
+	bottom: auto;
+	width: min(360px, calc(100vw - 16px));
+	max-width: calc(100vw - 16px);
+	height: auto;
+	max-height: 46vh;
+	border-radius: 14px;
+	box-shadow: 0 8px 32px rgba(0, 0, 0, 0.28);
+}
+body.fleur-epub-mobile .fleur-ai-panel--mobile.fleur-ai-panel--anchored.is-expanded {
 	max-height: min(78vh, 640px);
 }
 body.fleur-epub-mobile .fleur-ai-panel--mobile .fleur-ai-body {
@@ -2610,6 +2638,8 @@ body.fleur-epub-mobile .fleur-ai-panel--mobile .fleur-ai-header {
 	width: 28px;
 	height: 28px;
 	padding: 0;
+	box-sizing: border-box;
+	flex-shrink: 0;
 	margin-right: 4px;
 	background: transparent;
 	border: none;
@@ -2633,7 +2663,13 @@ body .fleur-ai-panel svg,
 body .fleur-ai-panel button svg {
 	stroke: currentColor !important;
 	fill: none !important;
+	/* 不被 flex 收缩：即使主题给 button 加了 padding，图标也保持自身尺寸可见 */
+	flex-shrink: 0 !important;
 }
+/* 按钮 padding 必须显式清零：Obsidian 全局 button 自带 padding（平板 .is-tablet 为
+   4px 20px），会把固定 40px 按钮的 SVG 内容区挤成 0 宽 —— 表现就是右下角发送键
+   只剩空白方块、展开键直接消失（图标描边锁只防主题清描边，防不住按钮内边距挤压）。
+   body .fleur-ai-panel + 按钮类 (0,3,1) 压过 .is-tablet button:not(.clickable-icon) (0,2,1)。 */
 body .fleur-ai-panel .fleur-ai-action-btn,
 body .fleur-ai-panel .fleur-ai-expand-btn,
 body .fleur-ai-panel .fleur-ai-close-btn {
@@ -2641,19 +2677,24 @@ body .fleur-ai-panel .fleur-ai-close-btn {
 	background: transparent;
 	border: none;
 	box-shadow: none;
+	padding: 0;
+	box-sizing: border-box;
 }
 body .fleur-ai-panel .fleur-ai-send-btn {
 	background: var(--background-secondary);
 	color: var(--text-normal);
 	box-shadow: none;
 	border: none;
+	padding: 0;
+	box-sizing: border-box;
 }
-/* 胶囊按钮同样做主题免疫：button 全局规则可能覆盖底色/文字色 */
+/* 胶囊按钮同样做主题免疫：button 全局规则可能覆盖底色/文字色/内边距 */
 body .fleur-ai-panel .fleur-ai-action-chip {
 	background: transparent;
 	color: var(--text-muted);
 	border: 1px solid var(--background-modifier-border, rgba(0,0,0,.12));
 	box-shadow: none;
+	padding: 3px 12px;
 }
 
 /* 移动端触控加大：工具图标 +2~4px、按钮热区同步放大（对标微信读书） */
@@ -2682,8 +2723,8 @@ body.fleur-epub-mobile .fleur-ai-action-btn svg {
 	width: 20px;
 	height: 20px;
 }
-/* 移动端胶囊：触控目标加大（微信读书式文字按钮） */
-body.fleur-epub-mobile .fleur-ai-action-chip {
+/* 移动端胶囊：触控目标加大（微信读书式文字按钮）；选择器带 .fleur-ai-panel 压过 .is-tablet button 内边距 */
+body.fleur-epub-mobile .fleur-ai-panel .fleur-ai-action-chip {
 	padding: 6px 16px;
 	font-size: 14px;
 	min-height: 34px;

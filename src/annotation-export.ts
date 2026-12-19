@@ -6,7 +6,7 @@ import { Notice } from 'obsidian';
 import type FleurEpubPlugin from './main';
 import type { EpubReaderView } from './reader-view';
 import { resolveAnnotationColor } from './reader-view';
-import { cleanAnnotationText, hasMarkdownSyntax } from './text-utils';
+import { cleanAnnotationText, escapeHtmlText, hasMarkdownSyntax, sanitizeExportFileName, sanitizeVaultFolder } from './text-utils';
 
 /** 按背景亮度选可读前景色（导出 Markdown 高亮底色用） */
 function pickReadableFg(bg: string): string {
@@ -47,9 +47,9 @@ export async function exportAnnotationsToNote(plugin: FleurEpubPlugin, reader: E
 		return;
 	}
 
-	const noteName = `${reader.getDisplayText()} - 批注笔记`;
-	// 导出文件夹（设置项，默认 FleurEpub；'' = vault 根目录）— fleur-pdf 同款逻辑
-	const folder = plugin.settings.noteFolder?.trim() || '';
+	const noteName = sanitizeExportFileName(`${reader.getDisplayText()} - 批注笔记`, '批注笔记');
+	// 导出文件夹（设置项，默认 FleurEpub；'' = vault 根目录）— 清洗为 vault 内相对路径，防书元数据/设置穿越
+	const folder = sanitizeVaultFolder(plugin.settings.noteFolder ?? '');
 	const notePath = folder ? `${folder}/${noteName}.md` : `${noteName}.md`;
 
 	try {
@@ -73,9 +73,9 @@ export async function exportAnnotationsToNote(plugin: FleurEpubPlugin, reader: E
 			grouped.get(key)!.push(ann);
 		}
 		for (const [chapter, items] of grouped) {
-			md += `## ${chapter}\n\n`;
+			md += `## ${escapeHtmlText(normalizeWhitespace(chapter))}\n\n`;
 			for (const ann of items) {
-				const t = normalizeWhitespace(ann.text);
+				const t = escapeHtmlText(normalizeWhitespace(ann.text));
 				const color = resolveAnnotationColor(ann.color);
 				if (ann.kind === 'highlight') {
 					const fg = pickReadableFg(color);
