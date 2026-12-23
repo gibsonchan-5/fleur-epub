@@ -27,6 +27,8 @@ import { StandaloneDictPopup } from './standalone-dict';
 import { Wordwise } from './wordwise';
 import { ReaderTTS } from './tts';
 import { TTSPlayerModal } from './tts-player';
+import { cleanTextWithFootnoteRefs, collectFootnoteRefsInRange, excludeFootnoteRectsFromRange, getRangeTextWithout } from './footnote-clean';
+import { extractFootnoteText, isBackReference, isFootnoteLink, normalizeFootnoteTarget } from './footnote-core';
 import '../vendor/foliate-js/view.js';
 
 export const VIEW_TYPE_EPUB = 'fleur-epub-view';
@@ -261,7 +263,14 @@ export class EpubReaderView extends FileView {
 	/** 上一次 relocate 的全书比例：判定位置是否真的变化（snap 校正等未变时不得关浮层） */
 	private lastRelocateFrac: number | null = null;
 	private currentSelDoc: Document | null = null;
+	/** 选区原始文本（复制用，保留注码） */
 	private selSnapshot = '';
+	/** 选区清洗后文本（剔除脚注注码；AI 解释 / 翻译 / 查词用） */
+	private selSnapshotClean = '';
+	/** 旧批注引文展示文本缓存（按 CFI 动态剔除注码，不改存储、不影响同步） */
+	private annQuoteCache = new Map<string, { sig: string; text: string }>();
+	/** 书籍代际：切书/卸载时递增，旧的异步解析结果不得写回新书的缓存或界面 */
+	private bookEpoch = 0;
 	/**
 	 * 当前章节文档（load 事件更新，与选区生命周期无关）。
 	 * 不能用 currentSelDoc 兼任：它会被 hideSelectionToolbar 无条件清空——
@@ -783,6 +792,8 @@ export class EpubReaderView extends FileView {
 	}
 
 	private async loadBook(file: TFile): Promise<void> {
+		// 新书代际：清空上一本书的离线章节文档与引文缓存，在途异步结果按 epoch 丢弃
+		this.resetBookScopedState();
 		// 开书诊断链（①读取 → ②解析 → ③章节 iframe → ④可阅读）：原为「移动端调试模式」
 		// 下的 Notice 诊断，随该开关一并移除，现仅 console.debug（审核规则允许 debug 级）。
 		const stage = (msg: string) => console.debug(`[FleurEPUB] ${msg}`);
@@ -836,10 +847,21 @@ export class EpubReaderView extends FileView {
 			});
 
 			// 标注绘制：按 kind 分发到 overlayer 的三种画法（对齐 fleur-pdf 高亮/划线/波浪线）
+			// 绘制前剔除选区内的脚注注码：高亮 / 划线矩形在注码处留空，注码不再被覆盖
+			//（顺带让移动端点按注码命中的是链接而不是高亮标注）。
 			view.addEventListener('draw-annotation', (e: CustomEvent) => {
-				const { draw, annotation } = e.detail ?? {};
+				const { draw, annotation, range } = e.detail ?? {};
 				const a = annotation as EpubAnnotation & { value: string };
 				const color = resolveAnnotationColor(a?.color);
+				if (range) {
+					try {
+						const r = range as Range;
+						const refs = collectFootnoteRefsInRange(r, this.sectionHrefForDoc(r.startContainer?.ownerDocument));
+						if (refs.length) excludeFootnoteRectsFromRange(r, refs);
+					} catch (err) {
+						console.warn('[FleurEPUB] 剔除脚注注码失败', err);
+					}
+				}
 				if (a?.kind === 'underline') draw(Overlayer.underline, { color, width: 2 });
 				else if (a?.kind === 'wavy') draw(Overlayer.squiggly, { color, width: 1.4 });
 				else draw(Overlayer.highlight, { color });
@@ -851,15 +873,17 @@ export class EpubReaderView extends FileView {
 			view.addEventListener('show-annotation', (e: CustomEvent) => {
 				const { value, range } = e.detail ?? {};
 				const ann = this.findLiveAnnotation((x) => x.cfi === value);
+				// 旧批注存储的引文可能仍带注码：展示时按当前 range 动态清洗（不改存储、不影响同步）
+				const quoteText = ann ? this.annotationQuoteText(ann, range) : undefined;
 				// 移动端：点按标注 → action sheet（查看 / 编辑 / 清除），替代桌面右键清除菜单语义；
 				// 侧边栏「定位标注」触发的 show-annotation 只闪位置，不弹 sheet
 				if (isMobileUI(this.plugin)) {
-					if (ann && !this.locating) this.showAnnotationActionSheet(ann, this.annHostFromRange(range));
+					if (ann && !this.locating) this.showAnnotationActionSheet(ann, this.annHostFromRange(range), quoteText);
 					return;
 				}
 				if (!ann?.comment) return;
 				const dhost = this.annHostFromRange(range);
-				this.showAnnotationViewer(ann, dhost.x, dhost.y);
+				this.showAnnotationViewer(ann, dhost.x, dhost.y, quoteText);
 			});
 
 			// 书内链接接管（微信读书式脚注弹卡）——先 preventDefault 拿下控制权，
@@ -1095,9 +1119,10 @@ export class EpubReaderView extends FileView {
 	 * 词与上下文在点击的同步段先行捕获——工具条随即收起，异步段里选区快照可能已被清理。
 	 */
 	private async dictLookup(bridge: FleurDictBridge, host: { x: number; y: number }): Promise<void> {
-		const word = this.selSnapshot.trim();
+		const snapshot = this.selSnapshotClean || this.selSnapshot;
+		const word = snapshot.trim();
 		if (!word) return;
-		const context = this.selSnapshot;
+		const context = snapshot;
 		// 查词来源由 fleur-epub 设置固定指定（不跟随 FleurDict 设置，因部分用户未装 FleurDict）
 		const source = this.plugin.settings.dictSource;
 		const shown = await bridge.lookupWordAt(word.toLowerCase(), host.x, host.y, {
@@ -1113,9 +1138,10 @@ export class EpubReaderView extends FileView {
 	 * 释义复用弹窗查询结果，不二次请求。
 	 */
 	private standaloneLookup(host: { x: number; y: number }): void {
-		const word = this.selSnapshot.trim();
+		const snapshot = this.selSnapshotClean || this.selSnapshot;
+		const word = snapshot.trim();
 		if (!word) return;
-		const context = this.selSnapshot;
+		const context = snapshot;
 		let prefetched = { meaning: '', phonetic: '' };
 		new StandaloneDictPopup(this.plugin, {
 			x: host.x,
@@ -1587,7 +1613,7 @@ export class EpubReaderView extends FileView {
 	 * 一个图标盖半页。
 	 *
 	 * 整表内联不可行（已实测回滚）：书内的字体 / 缩进类规则会以类选择器
-	 * 压过用户排版（书内字体被书内楷体覆盖）。故这里只「抢救」图片尺寸
+	 * 压过用户排版（书内字体覆盖正文）。故这里只「抢救」图片尺寸
 	 * 规则：提取声明了 width/height/max/min 维度或 vertical-align、且选择器
 	 * 命中元素全部为替换型媒体元素（img/svg/video/embed/object）的规则
 	 * 内联，其余书内样式维持被拦现状，用户排版基线逐像素不变。
@@ -2234,15 +2260,120 @@ export class EpubReaderView extends FileView {
 		return this.createAnnotationAt(seed.cfi, seed.text, kind, color);
 	}
 
+	/** 当前章节在 OPF 里的 href（book.sections[index].id），用于判断书内链接是否同文档 */
+	private sectionHrefForIndex(index: number | undefined): string | undefined {
+		if (typeof index !== 'number') return undefined;
+		const sec = this.foliateView?.book?.sections?.[index];
+		return typeof sec?.id === 'string' ? sec.id : (typeof sec?.href === 'string' ? sec.href : undefined);
+	}
+
+	private sectionHrefForDoc(doc: Document | null | undefined): string | undefined {
+		if (!doc) return undefined;
+		const entry = (this.foliateView?.renderer?.getContents?.() ?? []).find((c: any) => c.doc === doc);
+		return entry ? this.sectionHrefForIndex(entry.index) : undefined;
+	}
+
+	/** 展示用引文文本：按当前 range 动态剔除注码；无注码或失败时回退存储文本 */
+	private annotationQuoteText(ann: EpubAnnotation, range?: Range | null): string {
+		if (!range) return ann.text;
+		try {
+			const cleaned = cleanTextWithFootnoteRefs(range, this.sectionHrefForDoc(range.startContainer?.ownerDocument));
+			return cleaned ?? ann.text;
+		} catch {
+			return ann.text;
+		}
+	}
+
+	/** 章节离线文档（带缓存，供跨章脚注 / 旧批注引文清洗复用） */
+	private getSectionDoc(index: number): Promise<Document | null> {
+		let cached = this.fnDocCache.get(index);
+		if (!cached) {
+			cached = Promise.resolve(this.foliateView?.book?.sections?.[index]?.createDocument?.() ?? null).catch(() => null);
+			if (this.fnDocCache.size >= 6) {
+				const oldest = this.fnDocCache.keys().next().value;
+				if (typeof oldest === 'number') this.fnDocCache.delete(oldest);
+			}
+			this.fnDocCache.set(index, cached);
+		}
+		return cached;
+	}
+
+	/** 解析 CFI → 章节 Range 与章节 href（优先 live doc，跨章走离线文档缓存） */
+	private async resolveAnnotationRangeByCfi(cfi: string): Promise<{ range: Range; index: number; href?: string } | null> {
+		const view = this.foliateView;
+		if (!view?.resolveNavigation || !cfi) return null;
+		const epoch = this.bookEpoch;
+		try {
+			const nav = await view.resolveNavigation(cfi);
+			if (epoch !== this.bookEpoch) return null;
+			const index = nav?.index;
+			if (typeof index !== 'number' || typeof nav?.anchor !== 'function') return null;
+			const live = (view.renderer?.getContents?.() ?? []).find((c: any) => c.index === index);
+			let doc: Document | null = live?.doc ?? null;
+			if (!doc) doc = await this.getSectionDoc(index);
+			if (epoch !== this.bookEpoch || !doc) return null;
+			const range = nav.anchor(doc);
+			if (!range || typeof range.getClientRects !== 'function') return null;
+			return { range, index, href: this.sectionHrefForIndex(index) };
+		} catch {
+			return null;
+		}
+	}
+
+	/**
+	 * 旧批注引文文本的展示 / 导出清洗：按 CFI 解析出 range，剔除其内脚注注码。
+	 * 纯展示层行为：不写回 bookData，不改 CFI，不影响多端合并同步。
+	 */
+	async resolveAnnotationDisplayText(ann: EpubAnnotation): Promise<string> {
+		if (!ann?.text) return ann?.text ?? '';
+		const sig = `${ann.cfi}\u0000${ann.text}`;
+		const cached = this.annQuoteCache.get(ann.id);
+		if (cached && cached.sig === sig) return cached.text;
+		const epoch = this.bookEpoch;
+		let text = ann.text;
+		try {
+			const resolved = await this.resolveAnnotationRangeByCfi(ann.cfi);
+			if (epoch !== this.bookEpoch) return ann.text;
+			if (resolved) {
+				const refs = collectFootnoteRefsInRange(resolved.range, resolved.href);
+				if (refs.length) {
+					const cleaned = getRangeTextWithout(resolved.range, refs).trim();
+					if (cleaned) text = cleaned;
+				}
+			}
+		} catch {
+			/* 解析失败回退存储文本 */
+		}
+		if (epoch !== this.bookEpoch) return ann.text;
+		if (this.annQuoteCache.size >= 200) this.annQuoteCache.clear();
+		this.annQuoteCache.set(ann.id, { sig, text });
+		return text;
+	}
+
 	/** 捕获当前选区的 CFI 锚点（打开 AI 面板前快照，供「写入批注」延迟落点） */
 	private captureSelectionAnchor(): { cfi: string; text: string } | null {
 		const doc = this.currentSelDoc;
 		const sel = doc?.getSelection();
 		if (!doc || !sel || sel.isCollapsed || sel.rangeCount === 0) return null;
 		const range = sel.getRangeAt(0);
-		const text = sel.toString();
 		const entry = (this.foliateView?.renderer?.getContents?.() ?? []).find((c: any) => c.doc === doc);
 		if (!entry) return null;
+		// 批注引文剔除选区内的脚注注码（结构化识别，不碰普通数字）；
+		// 选区只包含注码时拒绝创建——否则会画出一个只盖住注码的高亮，重新挡住脚注卡点按
+		const href = this.sectionHrefForIndex(entry.index);
+		const refs = collectFootnoteRefsInRange(range, href);
+		let text = sel.toString();
+		if (refs.length) {
+			let cleaned = '';
+			try {
+				cleaned = getRangeTextWithout(range, refs).trim();
+			} catch { /* 清洗失败回退原文 */ }
+			if (!cleaned) {
+				new Notice('脚注注码不能单独标注', 2200);
+				return null;
+			}
+			text = cleaned;
+		}
 		try {
 			return { cfi: this.foliateView.getCFI(entry.index, range), text };
 		} catch (err) {
@@ -2328,18 +2459,32 @@ export class EpubReaderView extends FileView {
 			? range0.startContainer
 			: range0.startContainer.parentElement;
 		if (startEl?.closest('.fleur-translation')) return;
-		const text = sel.toString();
-		if (!text.trim()) return;
+		const rawText = sel.toString();
+		if (!rawText.trim()) return;
+		// 快照分两份：原始文本给「复制选段」；清洗后（剔除脚注注码）给 AI / 翻译 / 查词
+		// 只选中脚注注码时不弹工具条：既不能创建只盖注码的高亮，也不应把注码送去 AI/查词
+		let text = rawText;
+		const refs = collectFootnoteRefsInRange(range0, this.sectionHrefForDoc(doc));
+		if (refs.length) {
+			let cleaned = '';
+			try {
+				cleaned = getRangeTextWithout(range0, refs).trim();
+			} catch { /* 清洗失败回退原文 */ }
+			if (!cleaned) return;
+			text = cleaned;
+		}
 		// 移动端：同一文档上工具条已在显示 → 不拆建（selectionchange 偶发连发时防闪烁），仅刷新快照
 		if (mobile && this.selToolbar && this.currentSelDoc === doc) {
-			this.selSnapshot = text;
+			this.selSnapshot = rawText;
+			this.selSnapshotClean = text;
 			return;
 		}
 		this.selBarShownAt = Date.now();
 		this.hideAnnPopup();
 		this.hideSelectionToolbar();
 		this.currentSelDoc = doc;
-		this.selSnapshot = text;
+		this.selSnapshot = rawText;
+		this.selSnapshotClean = text;
 
 		const range = sel.getRangeAt(0);
 		// 跨页选区：union rect 的起点在当前页之外（位于前面的页），
@@ -2402,7 +2547,8 @@ export class EpubReaderView extends FileView {
 			this.aiAnnotSeed = this.captureSelectionAnchor();
 			// 收起原选区：Android 上选区手柄由合成器绘制，会浮在面板之上（表现为面板里残留「划线文本」）
 			try { this.currentSelDoc?.getSelection()?.removeAllRanges(); } catch { /* 忽略 */ }
-			new AIChatPanel(this.plugin, this.selSnapshot, 'explain', (comment) => this.saveAIAnnotation(comment)).open(host.x, host.y, anchorRect);
+			const snapshot = this.selSnapshotClean || this.selSnapshot;
+			new AIChatPanel(this.plugin, snapshot, 'explain', (comment) => this.saveAIAnnotation(comment)).open(host.x, host.y, anchorRect);
 		});
 		// ── 译（整合按钮）：单词/短语 → 查词；句子 → AI 翻译 ──
 		// 查词/翻译分流：FleurDict 在场走桥接（FleurDict 全功能）；不在场走内置管线
@@ -2415,11 +2561,11 @@ export class EpubReaderView extends FileView {
 			mkBtn('译', '查词（内置词典：释义 + 发音 + AI 详解 + 加入生词本）', () => this.standaloneLookup(host));
 		} else if (dictBridge) {
 			mkBtn('译', 'AI 翻译选中文本（FleurDict，窗内可对整句 AI 详解）', () => {
-				this.plugin.app.workspace.trigger('fleurdict:ai-translate', this.selSnapshot);
+				this.plugin.app.workspace.trigger('fleurdict:ai-translate', this.selSnapshotClean || this.selSnapshot);
 			});
 		} else {
 			mkBtn('译', 'AI 翻译选中文本（窗内可对整句 AI 详解）', () => {
-				new AIChatPanel(this.plugin, this.selSnapshot, 'translate').open(host.x, host.y, anchorRect);
+				new AIChatPanel(this.plugin, this.selSnapshotClean || this.selSnapshot, 'translate').open(host.x, host.y, anchorRect);
 			});
 		}
 
@@ -3157,7 +3303,7 @@ export class EpubReaderView extends FileView {
 	 * 有批注 → 批注内容直接可见，下方小工具栏（编辑 / 删除图标）；
 	 * 纯高亮/划线（无批注）→ 只给「清除高亮/直线/波浪线」动作，不展示原文。
 	 */
-	private showAnnotationActionSheet(ann: EpubAnnotation, host: { x: number; y: number }): void {
+	private showAnnotationActionSheet(ann: EpubAnnotation, host: { x: number; y: number }, quoteText?: string): void {
 		this.hideSelectionToolbar();
 		this.hideAnnPopup();
 		const pop = document.body.createDiv('fleur-epub-annview fleur-epub-annquick');
@@ -3217,7 +3363,7 @@ export class EpubReaderView extends FileView {
 		setIcon(editBtn.createSpan('fleur-epub-annquick-icon'), 'pencil');
 		editBtn.addEventListener('click', (e) => {
 			e.stopPropagation();
-			this.showAnnotationEditor(ann, host.x, host.y);
+			this.showAnnotationEditor(ann, host.x, host.y, quoteText);
 		});
 		const delBtn = bar.createDiv('fleur-epub-annquick-btn is-danger');
 		delBtn.setAttribute('aria-label', '删除批注');
@@ -3238,7 +3384,7 @@ export class EpubReaderView extends FileView {
 	// 查看气泡 fleur-epub-annview：FleurAnnotation tooltip 式（轻量、高度自适应、展开/收起），无任何记忆。
 
 	/** 编辑弹窗：添加/编辑批注（选区工具条 ✎ 进入） */
-	private showAnnotationEditor(ann: EpubAnnotation, hostX: number, hostY: number): void {
+	private showAnnotationEditor(ann: EpubAnnotation, hostX: number, hostY: number, quoteText?: string): void {
 		this.hideSelectionToolbar();
 		this.hideAnnPopup();
 		const pop = document.body.createDiv('fleur-epub-annpop');
@@ -3326,12 +3472,13 @@ export class EpubReaderView extends FileView {
 
 		// 正文区（fleurPDF Comment Dialog 式）：标注原文引用块 →「注释」标签 → 输入框 → 按钮行
 		const body = pop.createDiv('fleur-epub-annpop-body');
-		if (ann.text) {
+		const quoteValue = quoteText ?? ann.text;
+		if (quoteValue) {
 			const quote = body.createDiv('fleur-epub-annpop-quote');
 			quote
 				.createDiv('fleur-epub-annpop-quote-bar')
 				.setCssProps({ '--fleur-hl-color': resolveAnnotationColor(ann.color) });
-			quote.createDiv('fleur-epub-annpop-quote-text').setText(ann.text);
+			quote.createDiv('fleur-epub-annpop-quote-text').setText(quoteValue);
 		}
 		body.createDiv('fleur-epub-annpop-label').setText('注释');
 		const ta = body.createEl('textarea', 'fleur-epub-annpop-input');
@@ -3370,7 +3517,7 @@ export class EpubReaderView extends FileView {
 	}
 
 	/** 查看气泡：点击已有批注弹出（FleurAnnotation tooltip 式，高度自适应 + 展开/收起） */
-	private showAnnotationViewer(ann: EpubAnnotation, hostX: number, hostY: number): void {
+	private showAnnotationViewer(ann: EpubAnnotation, hostX: number, hostY: number, quoteText?: string): void {
 		this.hideSelectionToolbar();
 		this.hideAnnPopup();
 		const pop = document.body.createDiv('fleur-epub-annview');
@@ -3440,7 +3587,7 @@ export class EpubReaderView extends FileView {
 		setIcon(editBtn, 'pencil');
 		editBtn.addEventListener('click', (e) => {
 			e.stopPropagation();
-			this.showAnnotationEditor(ann, hostX, hostY);
+			this.showAnnotationEditor(ann, hostX, hostY, quoteText);
 		});
 		const delBtn = actions.createEl('button', 'fleur-epub-annview-action is-danger');
 		delBtn.title = '清除高亮与批注';
@@ -3509,24 +3656,10 @@ export class EpubReaderView extends FileView {
 			const { index, anchor } = resolved;
 
 			// 目标元素：同章用 live doc（即时、免解析），跨章用 createDocument 离线解析
-			let doc: Document | null = null;
+			const epoch = this.bookEpoch;
 			const live = (view.renderer?.getContents?.() ?? []).find((c: { index?: number }) => c.index === index);
-			if (live?.doc) doc = live.doc as Document;
-			else {
-				// createDocument 会整章解析 XHTML——大章节（如古籍注本）在 iPhone 上秒级延迟，
-				// 表现为「点脚注卡半天」。按序号 memoize（只读文档，缓存安全），上限 6 章控内存。
-				let cached = this.fnDocCache.get(index);
-				if (!cached) {
-					cached = Promise.resolve(book.sections?.[index]?.createDocument?.() ?? null)
-						.catch(() => null);
-					if (this.fnDocCache.size >= 6) {
-						const oldest = this.fnDocCache.keys().next().value;
-						if (typeof oldest === 'number') this.fnDocCache.delete(oldest);
-					}
-					this.fnDocCache.set(index, cached);
-				}
-				doc = (await cached) ?? null;
-			}
+			const doc: Document | null = (live?.doc as Document | undefined) ?? await this.getSectionDoc(index);
+			if (epoch !== this.bookEpoch) return; // 等待离线章节期间已切书：放弃本次弹卡
 			let el: Element | null | undefined = doc ? anchor?.(doc) : null;
 			// 兜底：folio 的 getHTMLFragment 只认 id，部分书用 name 属性锚点
 			if (!el && doc && href.includes('#')) {
@@ -3538,34 +3671,22 @@ export class EpubReaderView extends FileView {
 				return void view.goTo(href);
 			}
 
-			// 目标锚归一化：calibre / KindleGen 制书最常见形态是把 id 放在空锚或仅含
-			// 序号的内联锚上（<a id="m1"></a> / <a id="note_1">[1]</a>），注释内容全在
-			// 其后的同一父块里（<p class="note">…）。提升到父块再判定与提取——否则
-			// 空锚的 elText 为空、被启发式判成「非脚注」而跳转（某古典小说即此形态）。
-			// KindleGen（z-lib/亚马逊转制）还有第三种：锚是注释 <p> 前面的**块级**空
-			// <span id>（与 p 是兄弟）——closest 找不到块、parentElement 是 body，
-			// 直接提升会把整章当目标，判定全盘失灵（某报刊即此形态）。
-			let target = el;
-			const elText0 = (target.textContent ?? '').trim();
-			if (elText0.length === 0 || (elText0.length <= 4 && /[\d*†‡§①-⑳]/.test(elText0))) {
-				let block: Element | null = target.closest?.('p, li, dd, dt, blockquote, aside') ?? null;
-				if (!block || /^body$|^html$/i.test(block.tagName)) block = this.nextBlockOf(target);
-				if (block && !/^h[1-6]$/i.test(block.tagName)) target = block;
-			}
+			// 目标锚归一化（calibre / KindleGen 的空锚、序号锚提升到所在块；规则见 footnote-core）
+			const target = normalizeFootnoteTarget(el);
 
 			// 方向判定：注释里的回链（→ 正文）不是注码，弹卡会把正文当注释内容弹出来
-			if (this.isBackReference(a, target)) {
+			if (isBackReference(a, target)) {
 				trace(`${href} → jump（回链）`);
 				return void view.goTo(href);
 			}
 
 			// 分级识别脚注（标准标记 → class → 结构启发式）
-			if (!this.isFootnoteLink(a, target)) {
+			if (!isFootnoteLink(a, target)) {
 				trace(`${href} → jump（非脚注链接）`);
 				return void view.goTo(href);
 			}
 
-			const text = this.extractFootnoteText(target, a?.textContent ?? '');
+			const text = extractFootnoteText(target, a?.textContent ?? '');
 			if (!text) {
 				trace(`${href} → jump（脚注内容为空）`);
 				return void view.goTo(href);
@@ -3583,229 +3704,6 @@ export class EpubReaderView extends FileView {
 			trace(`${href} → jump（异常 ${err instanceof Error ? err.message : err}）`);
 			this.foliateView?.goTo(href);
 		}
-	}
-
-	/**
-	 * 回链（注释 → 正文）识别，用来给「点注脚却弹出原文」兜底。
-	 *
-	 * 注释块末尾常带返回引用（`<a href="#r2">[2]</a>` / `↩`）：它的引用文本同样是注码形态，
-	 * 而目标（正文段落）又常常很短——结构启发式会把这条回链当成注码，把正文原文当脚注弹出来。
-	 * 三条判据区分方向：
-	 *   ① 链接本身落在目标块内部（注释内锚点，弹卡只会弹自己）；
-	 *   ② 链接位于脚注/尾注容器里（aside、epub:type=footnote…）；
-	 *   ③ 互指：链接自身没有 id（回链的典型形态）而它所在块被目标块里的链接指回来。
-	 * 命中一律走 goTo，等于回到「跳转到注解位置」的旧行为，不会误导。
-	 */
-	private isBackReference(a: HTMLElement | null | undefined, target: Element): boolean {
-		if (!a) return false;
-		if (target.contains(a)) return true;
-		if (this.inNoteContainer(a)) return true;
-		// 注码自身通常带 id（目标里的回链指向它），所以只对「无 id 的链接」做互指反查，
-		// 避免把正常的注码当成回链。
-		if (a.id) return false;
-		const host = a.closest?.('[id]') as HTMLElement | null;
-		const refId = host?.id ?? '';
-		if (!refId) return false;
-		try {
-			return !!target.querySelector(`a[href="#${CSS.escape(refId)}"]`);
-		} catch {
-			return false;
-		}
-	}
-
-	/** 元素是否位于脚注/尾注容器内（aside 或 note 系列标记，或 KindleGen 注释块）。 */
-	private inNoteContainer(el: Element | null | undefined): boolean {
-		for (let cur: Element | null = el ?? null; cur; cur = cur.parentElement) {
-			const tag = cur.tagName?.toLowerCase() ?? '';
-			if (tag === 'body') return false;
-			if (tag === 'aside') return true;
-			if (this.isKindleNoteBlock(cur)) return true;
-			const mark = `${cur.getAttribute?.('epub:type') ?? ''} ${cur.getAttribute?.('role') ?? ''}`;
-			if (/footnote|endnote|sidenote|\bnote\b/i.test(mark)) return true;
-			const cls = cur.getAttribute?.('class') ?? '';
-			if (/(^|[\s_-])(footnote|endnote|sidenote|fnote|annotation)/i.test(cls)) return true;
-		}
-		return false;
-	}
-
-	/**
-	 * KindleGen 注释块识别（无任何 epub 标记的 z-lib / 亚马逊转制书）：
-	 *
-	 *   <span id="fileposY"></span> <p><a href="…#fileposX">[5]</a> 注释文字…</p>
-	 *
-	 * 特征有三：块自身无 id/标记；紧邻前兄弟是一个**空的块级锚**（span/a[id]，
-	 * 注码跳到这里）；块内第一个元素是短注码形态的回链。正文锚则是长在段落
-	 * 内部的行内 span（<p>…<span id="fileposX"></span><sup><a>[5]</a></sup>…</p>），
-	 * 不会命中「块级前锚 + 块首注码」的组合，所以方向不会判反。
-	 */
-	private isKindleNoteBlock(block: Element | null | undefined): boolean {
-		if (!block || !/^(p|li|dd|dt|blockquote)$/i.test(block.tagName ?? '')) return false;
-		const prev = block.previousElementSibling;
-		if (!prev || !prev.id) return false;
-		if ((prev.textContent ?? '').trim() !== '') return false;
-		if (!/^(span|a)$/i.test(prev.tagName)) return false;
-		const first = block.firstElementChild;
-		if (!first || first.tagName?.toLowerCase() !== 'a') return false;
-		const t = (first.textContent ?? '').trim();
-		return t.length > 0 && t.length <= 8 && this.isMarkerOnlyText(t);
-	}
-
-	/** 从元素向后找第一个块级兄弟（KindleGen 的注释锚 → 注释块）。 */
-	private nextBlockOf(el: Element | null | undefined): Element | null {
-		let n: Element | null = el?.nextElementSibling ?? null;
-		while (n) {
-			if (/^(p|li|dd|dt|blockquote|aside)$/i.test(n.tagName)) return n;
-			n = n.nextElementSibling;
-		}
-		return null;
-	}
-
-	/** 分级识别脚注链接：
-	 * ① 标准标记：引用侧 epub:type/role=noteref；目标侧 footnote/note、doc-footnote、aside
-	 * ② class 兜底：footnote / noteref / endnote / sidenote / fnote / annotation（覆盖某唐诗注本 p.fnote、某历史读物 p.annotation 等国产制书命名）
-	 * ③ 结构启发式：短文本标记（上标 / 数字 / 符号序号）指向小块元素 → 视为脚注
-	 */
-	private isFootnoteLink(a: HTMLElement | null | undefined, el: Element | null | undefined): boolean {
-		const mark = (x: Element | null | undefined) =>
-			`${x?.getAttribute?.('epub:type') ?? ''} ${x?.getAttribute?.('role') ?? ''}`;
-		const cls = (x: Element | null | undefined) => x?.getAttribute?.('class') ?? '';
-		if (/noteref/i.test(mark(a))) return true;
-		if (/footnote|sidenote|endnote|\bnote\b/i.test(mark(el))) return true;
-		if (el?.tagName?.toLowerCase() === 'aside') return true;
-		if (/(^|[\s_-])(footnote|noteref|endnote|sidenote|fnote|annotation)/i.test(`${cls(a)} ${cls(el)}`)) return true;
-		// 结构启发式：引用是短文本（≤8 字符）且含序号形态（数字/星号/剑号/圈码），目标为小块正文
-		const refText = (a?.textContent ?? '').trim();
-		const elText = (el?.textContent ?? '').trim();
-		const markerLike = !!a?.querySelector?.('sup')
-			|| a?.parentElement?.tagName?.toLowerCase() === 'sup'
-			|| /[\d*\u2020\u2021\u00a7\u2460-\u2473\u3251-\u325f\u32b1-\u32bf]/.test(refText);
-		const shortRef = refText.length > 0 && refText.length <= 8;
-		// 上限 1200：目标多为「提升后的注释父块」，长注释（如长篇注疏数百字）不应被误杀
-		const smallTarget = elText.length > 0 && elText.length <= 1200 && !/^h[1-6]$/i.test(el?.tagName ?? '');
-		return !!(markerLike && shortRef && smallTarget);
-	}
-
-	/** 纯序号形态：「(1)」「[2]」「*」「①」等——说明锚点落在词典 dt / 独立标记节点上 */
-	private isMarkerOnlyText(t: string): boolean {
-		return /^[(（[]?[0-9*†‡§①-⑳]{1,4}[)）\].。]?$/.test(t.replace(/\s+/g, ''));
-	}
-
-	/** 提取脚注纯文本：按块级元素分段；剥掉回链小链接（↩ / 返回 / ↑ 等）避免噪声 */
-	private extractFootnoteText(el: Element, refText = ''): string {
-		const collect = (node: Element): string => {
-			const clone = node.cloneNode(true) as Element;
-			// KindleGen 形态：块首的回链（<p><a href=…>[1]</a> 注释…</p>）剥整条，
-			// 否则卡片正文以「[1] 」开头；普通链接保文字去壳，不丢内容
-			const first = clone.firstElementChild;
-			if (first?.tagName?.toLowerCase() === 'a' && this.isMarkerOnlyText(first.textContent ?? '')) {
-				first.remove();
-			}
-			clone.querySelectorAll('a[href]').forEach((x) => {
-				const t = (x.textContent ?? '').trim();
-				// 仅剥回链符号（↩ ↑ ← 返回 等）；普通链接（哪怕短）保文字去壳，不丢内容
-				if (!t || /^[↩↑←⟲⌂🔙\s]+$/u.test(t) || t === '返回') x.remove();
-				else x.replaceWith(...Array.from(x.childNodes));
-			});
-			// 嵌套脚注容器（<div id=n2>(2)…<div id=n3>…</div>…）：截掉带 id 的后续子块，只留本条
-			const idKids = Array.from(clone.children).filter((c) => c.hasAttribute('id') || c.hasAttribute('name'));
-			if (idKids.length >= 2) {
-				const cut = Array.prototype.indexOf.call(clone.children, idKids[1]);
-				if (cut > 0) while (clone.children.length > cut) clone.children[clone.children.length - 1].remove();
-			}
-			const blocks = Array.from(clone.querySelectorAll('p, li, blockquote, dd, dt, h1, h2, h3, h4, h5, h6'));
-			const lines = blocks.length
-				? blocks.map((b) => (b.textContent ?? '').replace(/\s+/g, ' ').trim()).filter(Boolean)
-				: [(clone.textContent ?? '').replace(/\s+/g, ' ').trim()];
-			// 相邻去重：嵌套块（aside > ol > li > p）会让父块与子块各收一遍同一文字
-			//（某社会学著作/掌阅系 aside[id] 内 li[id] 即此形态），表现为卡片正文重复两遍
-			return lines.filter((l, i) => i === 0 || l !== lines[i - 1]).join('\n');
-		};
-		// 纯序号形态：「(1)」「[2]」「*」「①」等——说明锚点落在词典 dt / 独立标记节点上
-		const isMarkerOnly = (t: string) => this.isMarkerOnlyText(t);
-		// 同一父级内、锚点之后直到下一个带 id 元素（下一条标记）之间的内容 = 本条正文
-		const collectTail = (node: Element): string => {
-			let out = '';
-			let n: Node | null = node.nextSibling;
-			while (n) {
-				if (n.nodeType === Node.ELEMENT_NODE) {
-					const e = n as Element;
-					if (e.hasAttribute('id') || e.hasAttribute('name')) break;
-					// 内联壳（span/sup 等）：剥回链符号后并入
-					out += (e.textContent ?? '').replace(/[↩↑←⟲⌂🔙]/gu, '');
-				} else {
-					out += n.textContent ?? '';
-				}
-				n = n.nextSibling;
-			}
-			return out.replace(/\s+/g, ' ').trim();
-		};
-		// 序号分段：提取结果含多条脚注（无 id 平铺容器）时，按引用序号切出对应条目
-		const sliceByMarker = (full: string, want: number): string | null => {
-			// 前一字符是数字的匹配一律剔除：序号正则的开括号可选，「（2016）」会切出
-			// 假标记「016）」（纯数字+闭括号），把本条脚注拦腰截断（某财经读物即此案例）
-			const ms = Array.from(full.matchAll(/[(（[]?(\d{1,3})[)）\].、．]/g))
-				.filter((m) => {
-					const i = m.index ?? 0;
-					return i === 0 || !/\d/.test(full[i - 1]!);
-				});
-			if (ms.length < 2) return null;
-			const nums = ms.map((m) => parseInt(m[1]!, 10));
-			const idx = nums.indexOf(want);
-			if (idx < 0) return null;
-			let inc = 0;
-			for (let i = 1; i < nums.length; i++) if (nums[i]! > nums[i - 1]!) inc++;
-			if (inc < nums.length - 2) return null; // 序号非递增 → 不是脚注列表，不切
-			const start = ms[idx]!.index ?? 0;
-			const end = idx + 1 < ms.length ? ms[idx + 1]!.index ?? full.length : full.length;
-			return full.slice(start, end).trim() || null;
-		};
-		let text = collect(el).trim();
-		if (text && isMarkerOnly(text)) {
-			// ① 本条正文是同一父级内、锚点之后的节点（p.fnote：<a id>(2)</a> 某诗注：…）——
-			//    nextElementSibling 会跳过文本节点误取下一条，必须先沿 nextSibling 收集
-			const tail = collectTail(el);
-			if (tail && !isMarkerOnly(tail)) {
-				return `${text}\n${tail}`;
-			}
-			// ② 正文在相邻元素（dd / 下一段 / 下一个 li）——向后找最多 3 个兄弟
-			let sib = el.nextElementSibling;
-			for (let i = 0; sib && i < 3; i++) {
-				const t = collect(sib).trim();
-				if (t && !isMarkerOnly(t)) {
-					text = `${text}\n${t}`;
-					return text;
-				}
-				sib = sib.nextElementSibling;
-			}
-			// ③ 兜底：el 是包裹层的子标记（如 <li><sup id>…</sup></li>），从父层的下一个兄弟找
-			const parent = el.parentElement;
-			if (parent && parent !== el.ownerDocument?.body) {
-				let psib = parent.nextElementSibling;
-				for (let i = 0; psib && i < 3; i++) {
-					const t = collect(psib).trim();
-					if (t && !isMarkerOnly(t)) {
-						text = `${text}\n${t}`;
-						return text;
-					}
-					psib = psib.nextElementSibling;
-				}
-			}
-		}
-		// 引用侧带数字且提取文本包含多条递增序号 → 只保留对应条目
-		if (text) {
-			const refNum = refText.match(/\d{1,3}/);
-			if (refNum) {
-				const seg = sliceByMarker(text, parseInt(refNum[0], 10));
-				if (seg && seg.length < text.length) text = seg;
-			}
-		}
-		// 引用序号与提取文本开头的标记重复（目标提升到父块后，注释文本常自带「[1] 」前缀）→ 剥掉
-		if (text && refText) {
-			const esc = refText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-			const stripped = text.replace(new RegExp(`^\\s*${esc}\\s*`), '').trim();
-			if (stripped) text = stripped;
-		}
-		return text;
 	}
 
 	/** 脚注卡片（微信读书式）：标题 + 可滚动内容 + 「查看脚注位置」跳转（长尾注兜底） */
@@ -4064,7 +3962,22 @@ export class EpubReaderView extends FileView {
 		}, 800);
 	}
 
+	/**
+	 * 清空按书隔离的缓存并推进书籍代际：
+	 * 同一 leaf 换书时 ReaderView 实例会复用，离线章节文档（fnDocCache）与旧批注引文缓存
+	 * （annQuoteCache）若不清空，下一本书的批注清洗会命中上一本书的文档/文本。
+	 * epoch 递增后，切书前已在途的异步解析结果不得再写回缓存或界面。
+	 */
+	private resetBookScopedState(): void {
+		this.bookEpoch++;
+		this.fnDocCache.clear();
+		this.annQuoteCache.clear();
+		this.selSnapshot = '';
+		this.selSnapshotClean = '';
+	}
+
 	private async teardownBook(): Promise<void> {
+		this.resetBookScopedState();
 		if (this.saveTimer !== null) {
 			window.clearTimeout(this.saveTimer);
 			this.saveTimer = null;

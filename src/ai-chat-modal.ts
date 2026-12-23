@@ -38,8 +38,8 @@ function createSvgEl(parent: Node, tag: string, attrs?: Record<string, string>):
     }
   }
   if (tag === 'svg') {
-    // 主题免疫：部分主题（如部分安卓平板上遇到的）用 button svg 规则清掉描边，
-    // 表现为发送/停止/展开按钮成空白方块（iOS 同代码正常）。svg 的 stroke="currentColor"
+    // 主题免疫：部分主题（如部分安卓平板环境遇到的）用 button svg 规则清掉描边，
+    // 表现为发送/停止/展开按钮成空白方块（其它平台同代码正常）。svg 的 stroke="currentColor"
     // 只是表现属性，优先级最低；描边/填充/线宽的 important 锁改由 styles.css 的
     // .fleur-epub-ai-icon 承担。注意 `!important` 之间按特异性决胜，所以那边的类名
     // 故意重复三次（(0,3,0)）——实测可压过主题的 (0,1,2)/(0,2,2) 写法（含带 important 的），

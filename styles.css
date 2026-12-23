@@ -1757,8 +1757,8 @@ body.fleur-epub-mobile .fleur-epub-annquick-icon svg {
 
 /*
  * AI 面板图标的「主题免疫」锁。
- * 背景：部分安卓主题（部分安卓平板上遇到过）用 `button svg` 规则清掉描边，表现为发送 /
- * 停止 / 展开按钮成空白方块（iOS 同代码正常）。svg 的 stroke="currentColor" 只是表现
+ * 背景：部分安卓主题用 `button svg` 规则清掉描边，表现为发送 /
+ * 停止 / 展开按钮成空白方块（其它平台同代码正常）。svg 的 stroke="currentColor" 只是表现
  * 属性，优先级最低，会被主题规则盖掉。
  * 这里用「类 + important」把描边 / 填充 / 线宽锁死。重要：`!important` 之间按特异性
  * 决胜，所以类名**故意重复三次**把特异性提到 (0,3,0)，用于压过常见的主题写法

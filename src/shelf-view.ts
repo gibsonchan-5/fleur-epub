@@ -553,9 +553,18 @@ export class ShelfView extends ItemView {
 		// 选中文本：默认 3 行截断，点击展开/收起
 		const textWrap = row.createDiv('fleur-epub-card-text-wrap');
 		const textEl = textWrap.createDiv('fleur-epub-card-text');
-		textEl.textContent = normalizeWhitespace(ann.text);
+		const initialText = normalizeWhitespace(ann.text);
+		textEl.textContent = initialText;
 		textEl.setAttribute('title', '点击查看完整内容');
 		textEl.addEventListener('click', () => textEl.toggleClass('is-expanded', !textEl.hasClass('is-expanded')));
+		// 旧批注存储的引文可能带脚注注码：异步按 CFI 清洗后刷新文本（不改存储、不影响同步）
+		const reader = this.plugin.getActiveReader();
+		if (reader) {
+			void reader.resolveAnnotationDisplayText(ann).then((text) => {
+				const next = normalizeWhitespace(text);
+				if (next !== initialText && textEl.isConnected) textEl.textContent = next;
+			});
+		}
 
 		// 批注区：有批注显示文本 + 悬停编辑/删除；无批注显示「+ 添加批注」入口
 		const slot = main.createDiv('fleur-epub-comment-slot');
@@ -742,9 +751,12 @@ export class ShelfView extends ItemView {
 		loading.createDiv({ text: 'AI 正在生成批注…', cls: 'fleur-epub-ai-loading-text' });
 		const streamEl = loading.createDiv('fleur-epub-ai-stream');
 
+		// 旧批注存储的选段可能带脚注注码：送 AI 前按 CFI 清洗（与高亮/批注引文一致）
+		const reader = this.plugin.getActiveReader();
+		const sourceText = reader ? await reader.resolveAnnotationDisplayText(ann) : ann.text;
 		const systemPrompt = resolveSystemPrompt(this.plugin.settings.promptPreset, this.plugin.settings.customPrompts, {
 			applyLimit: true,
-			sourceTextLength: ann.text.length,
+			sourceTextLength: sourceText.length,
 			baseLimit: this.plugin.settings.annotationLimit,
 		});
 
@@ -753,7 +765,7 @@ export class ShelfView extends ItemView {
 		await ai.streamChat(
 			[
 				{ role: 'system', content: systemPrompt },
-				{ role: 'user', content: `请为以下选段写一条批注：\n\n${ann.text}` },
+				{ role: 'user', content: `请为以下选段写一条批注：\n\n${sourceText}` },
 			],
 			(chunk) => {
 				full.push(chunk);

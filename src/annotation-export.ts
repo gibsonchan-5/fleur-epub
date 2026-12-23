@@ -75,7 +75,9 @@ export async function exportAnnotationsToNote(plugin: FleurEpubPlugin, reader: E
 		for (const [chapter, items] of grouped) {
 			md += `## ${escapeHtmlText(normalizeWhitespace(chapter))}\n\n`;
 			for (const ann of items) {
-				const t = escapeHtmlText(normalizeWhitespace(ann.text));
+				// 旧批注存储文本可能带脚注注码：导出时按 CFI 动态清洗（不改存储）
+				const displayText = await reader.resolveAnnotationDisplayText(ann);
+				const t = escapeHtmlText(normalizeWhitespace(displayText));
 				const color = resolveAnnotationColor(ann.color);
 				if (ann.kind === 'highlight') {
 					const fg = pickReadableFg(color);

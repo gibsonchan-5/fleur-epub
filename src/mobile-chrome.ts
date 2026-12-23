@@ -381,7 +381,15 @@ export class MobileChrome {
 				main.createDiv('fleur-epub-sheet-ann-label').setText(ann.chapterLabel || '批注');
 				// 原文在上（高亮/划线/批注都显示），批注内容在下（左竖线区分，微信读书式）
 				const text = (ann.text || '').replace(/\s+/g, ' ').trim();
-				if (text) main.createDiv('fleur-epub-sheet-ann-text').setText(text.slice(0, 60));
+				if (text) {
+					const textEl = main.createDiv('fleur-epub-sheet-ann-text');
+					textEl.setText(text.slice(0, 60));
+					// 旧批注引文可能带脚注注码：异步按 CFI 清洗后刷新（不改存储）
+					void this.view.resolveAnnotationDisplayText(ann).then((cleaned) => {
+						const next = (cleaned || '').replace(/\s+/g, ' ').trim();
+						if (next && textEl.isConnected) textEl.setText(next.slice(0, 60));
+					});
+				}
 				if (ann.comment) {
 					const comment = cleanAnnotationText(ann.comment).replace(/\s+/g, ' ').trim();
 					if (comment) main.createDiv('fleur-epub-sheet-ann-comment').setText(comment.slice(0, 60));
