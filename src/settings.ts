@@ -28,6 +28,9 @@ export type ReaderTheme = 'light' | 'dark' | 'sepia' | 'green' | 'custom';
 /** 对照翻译引擎：AI（大模型，支持文言→白话）/ 微软机翻（免密钥、快、零 token） */
 export type TranslationEngineKind = 'ai' | 'microsoft';
 
+/** 分页翻页效果：平移（slide）/ 淡入淡出（fade）/ 缩放（zoom）/ 无动画（none） */
+export type PageTurnStyle = 'slide' | 'fade' | 'zoom' | 'none';
+
 /** 独立生词本词条（dictSyncWordbook = false 时写入 settings.wordbook） */
 export interface WordbookItem {
 	word: string;
@@ -62,6 +65,8 @@ export interface FleurEpubSettings {
 	// ── 阅读外观（顶栏 Aa 面板，微信读书式） ──
 	/** 背景主题 */
 	theme: ReaderTheme;
+	/** 分页模式翻页效果（平移 / 淡入淡出 / 缩放 / 无动画） */
+	pageTurnStyle: PageTurnStyle;
 	/**
 	 * 自定义阅读背景图，双槽（theme = 'custom' 时取 customBgIdx 指向的槽）。
 	 * 每槽存压缩后的 JPEG data URI（导入时 canvas 缩到最长边 ≤1600px、质量 0.8）：
@@ -226,6 +231,7 @@ export const DEFAULT_SETTINGS: FleurEpubSettings = {
 	columns: 1,
 	footnotePopupOnDesktop: true,
 	theme: 'light',
+	pageTurnStyle: 'slide',
 	customBgs: ['', ''],
 	customBgIdx: 0,
 	pageMargin: 36,

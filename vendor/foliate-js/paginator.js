@@ -517,6 +517,9 @@ export class Paginator extends HTMLElement {
     // fleur-epub patch: 滚动模式章缘过冲累计（触摸端跨章），及跨章冷却时间戳
     #edgeOverscroll = null
     #edgeTouchCoolUntil = 0
+    // fleur-epub patch: transform 合成翻页动画句柄（可提前结束以响应连点）与滚动事件忽略期
+    #slide = null
+    #slideSeq = 0
     #lastVisibleRange
     constructor() {
         super()
@@ -995,13 +998,14 @@ export class Paginator extends HTMLElement {
             if (this.#touchScrolled) e.preventDefault()
             return
         }
-        // fleur-epub patch: 轻点抖动（<8px）不进入滑动，不 preventDefault（保留原生 click 给标注/按钮）、
-        // 不计 touchScrolled、不挪动位置——松手后由宿主 touchend 点按路由翻页，避免「点一下内容先抖再弹回」。
+        // fleur-epub patch: 始终 preventDefault（即使仍在 8px 轻点容差内）——否则 Android WebView
+        // 会把轻微抖动判为原生手势并发 touchcancel，后续 touchend 收不到、点按翻页彻底失效。
+        // 容差内不进入滑动、不挪动位置；松手后由宿主 touchend 点按路由翻页。
+        e.preventDefault()
         const touch = e.changedTouches[0]
         const x = touch.screenX, y = touch.screenY
         if (!this.#touchScrolled
             && Math.abs(x - state.x) < 8 && Math.abs(y - state.y) < 8) return
-        e.preventDefault()
         const dx = state.x - x, dy = state.y - y
         const dt = Math.max(1, e.timeStamp - state.t)
         state.x = x
@@ -1069,9 +1073,18 @@ export class Paginator extends HTMLElement {
         const offset = this.#getRectMapper()(rect).left
         return this.#scrollToPage(Math.floor(offset / this.size) + (this.#rtl ? -1 : 1), reason)
     }
+    #cancelSlide() {
+        const slide = this.#slide
+        if (!slide) return
+        this.#slide = null
+        this.#slideSeq++
+        slide.finish()
+    }
     async #scrollTo(offset, reason, smooth) {
         const element = this.#container
         const { scrollProp, size } = this
+        // fleur-epub patch: 新导航/定位开始前先收尾未完成的合成翻页（取消回调，不让旧动画覆盖本次定位）
+        this.#cancelSlide()
         if (element[scrollProp] === offset) {
             this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
             this.#afterScroll(reason)
@@ -1086,6 +1099,109 @@ export class Paginator extends HTMLElement {
             const isPageTurn = reason === 'page'
             const attrMs = Number(this.getAttribute('page-turn-ms')) || 0
             const turnMs = isPageTurn ? (attrMs || 400) : Math.min(300, attrMs || 300)
+            const styleRaw = (this.getAttribute('page-turn-style') || 'slide').toLowerCase()
+            const style = styleRaw === 'fade' || styleRaw === 'zoom' || styleRaw === 'none' ? styleRaw : 'slide'
+            if (style === 'none') {
+                // 无动画：直接落位（仍派发 relocate 更新进度/目录）
+                element[scrollProp] = offset
+                this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
+                this.#afterScroll(reason)
+                return
+            }
+            const viewEl = this.#view?.element
+            if (!this.scrolled && !this.#vertical && typeof viewEl?.animate === 'function') {
+                const from = element[scrollProp]
+                if (style === 'fade' || style === 'zoom') {
+                    // fleur-epub patch: 淡入淡出 / 缩放翻页——前半段旧页淡出（缩放 0.94），
+                    // 中途切页，后半段新页淡入（缩放 1.04→1）；全程合成器 opacity/transform，不逐帧改 scrollLeft。
+                    let resolveDone = () => {}
+                    const done = new Promise(resolve => { resolveDone = resolve })
+                    const slideSeq = ++this.#slideSeq
+                    const anims = []
+                    let settled = false
+                    const cleanup = () => {
+                        for (const a of anims) { try { a.cancel() } catch { /* noop */ } }
+                        anims.length = 0
+                        viewEl.style.transform = ''
+                        viewEl.style.transformOrigin = ''
+                        viewEl.style.opacity = ''
+                    }
+                    const settle = () => {
+                        if (settled) return
+                        settled = true
+                        cleanup()
+                        // 已被更新的翻页动画取代：丢弃这次迟到的收尾，只解除等待
+                        if (slideSeq !== this.#slideSeq) { resolveDone(); return }
+                        this.#slide = null
+                        this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
+                        this.#afterScroll(reason)
+                        resolveDone()
+                    }
+                    const finish = () => {
+                        element[scrollProp] = offset
+                        this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
+                        settle()
+                    }
+                    this.#slide = { finish }
+                    const half = Math.max(70, Math.round(turnMs * 0.45))
+                    const play = async () => {
+                        try {
+                            if (style === 'zoom') viewEl.style.transformOrigin = `${from + size / 2}px 50%`
+                            const outFrames = style === 'zoom'
+                                ? [{ opacity: 1, transform: 'scale(1)' }, { opacity: 0, transform: 'scale(0.94)' }]
+                                : [{ opacity: 1 }, { opacity: 0 }]
+                            const a1 = viewEl.animate(outFrames, {
+                                duration: half, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'both',
+                            })
+                            anims.push(a1)
+                            await a1.finished
+                            if (settled || slideSeq !== this.#slideSeq) return
+                            element[scrollProp] = offset
+                            this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
+                            if (style === 'zoom') viewEl.style.transformOrigin = `${offset + size / 2}px 50%`
+                            const inFrames = style === 'zoom'
+                                ? [{ opacity: 0, transform: 'scale(1.04)' }, { opacity: 1, transform: 'scale(1)' }]
+                                : [{ opacity: 0 }, { opacity: 1 }]
+                            const a2 = viewEl.animate(inFrames, {
+                                duration: Math.max(60, turnMs - half), easing: 'cubic-bezier(0, 0, 0.2, 1)', fill: 'both',
+                            })
+                            anims.push(a2)
+                            await a2.finished
+                            settle()
+                        } catch {
+                            settle()
+                        }
+                    }
+                    void play()
+                    return done
+                }
+                // 平移（默认）：WAAPI transform 合成动画，整页容器从旧位置滑到新位置（旧页滑出、新页滑入）
+                const delta = offset - from
+                element[scrollProp] = offset
+                this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
+                const anim = viewEl.animate(
+                    [
+                        { transform: `translate3d(${delta}px, 0, 0)` },
+                        { transform: 'translate3d(0, 0, 0)' },
+                    ],
+                    { duration: turnMs, easing: 'cubic-bezier(0.22, 0.61, 0.36, 1)', fill: 'both' },
+                )
+                const slideSeq = ++this.#slideSeq
+                let settled = false
+                const settle = () => {
+                    if (settled) return
+                    settled = true
+                    try { anim.cancel() } catch { /* noop */ }
+                    // 已被更新的翻页动画取代：丢弃这次迟到的收尾，避免覆盖新动画的边界与进度
+                    if (slideSeq !== this.#slideSeq) return
+                    this.#slide = null
+                    this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
+                    this.#afterScroll(reason)
+                }
+                const finish = () => { try { anim.finish() } catch { /* already finished */ } }
+                this.#slide = { finish }
+                return anim.finished.then(settle, settle)
+            }
             return animate(
                 element[scrollProp], offset, turnMs,
                 isPageTurn ? easeOutCubic : (attrMs ? easeOutCubic : easeOutQuad),
@@ -1267,8 +1383,15 @@ export class Paginator extends HTMLElement {
         // （动画 + wait(100)）尚未释放，静默 return 会导致滚轮接力被吞、滚动卡死 4s。
         // 改为等锁释放后重试（50ms 步进，上限 ~2.5s）。
         if (this.#locked) {
+            // fleur-epub patch: 连点翻页不等动画走完——活跃中的幻灯片动画立即收尾，下一帧就位，
+            // 保持「点一下翻一页」的跟手感（章节加载锁无 slide，仍按 50ms 步进等待）。
+            if (this.#slide) {
+                this.#slide.finish()
+                await wait(16)
+            } else {
+                await wait(50)
+            }
             if (retried > 50) return
-            await wait(50)
             return this.#turnPage(dir, distance, retried + 1)
         }
         this.#locked = true
