@@ -2463,7 +2463,7 @@ body.fleur-epub-mobile .fleur-epub-sheet-range {
 	accent-color: var(--fleur-epub-accent, var(--interactive-accent));
 }
 
-/* 批注 sheet：色点 + 章节标签 + 摘录 */
+/* 批注 sheet：归属路径分组标题 + 色点 + 摘录 */
 body.fleur-epub-mobile .fleur-epub-sheet-ann {
 	display: flex;
 	align-items: flex-start;
@@ -2486,10 +2486,24 @@ body.fleur-epub-mobile .fleur-epub-sheet-ann-main {
 	flex: 1;
 	min-width: 0;
 }
-body.fleur-epub-mobile .fleur-epub-sheet-ann-label {
+/* 批注 sheet：按归属路径分组（与桌面书架批注 tab 同口径：组序首条出现、组内按排序设置） */
+body.fleur-epub-mobile .fleur-epub-sheet-ann-groups {
+	padding-top: 2px;
+}
+body.fleur-epub-mobile .fleur-epub-sheet-ann-group + .fleur-epub-sheet-ann-group {
+	margin-top: 6px;
+	padding-top: 2px;
+	border-top: 1px solid var(--background-modifier-border);
+}
+body.fleur-epub-mobile .fleur-epub-sheet-ann-group-title {
+	padding: 8px 12px 4px;
 	font-size: 12px;
+	font-weight: 600;
+	letter-spacing: 0.02em;
 	color: var(--fleur-epub-text-muted, var(--text-muted));
-	margin-bottom: 2px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 body.fleur-epub-mobile .fleur-epub-sheet-ann-text {
 	font-size: 14px;
@@ -2780,8 +2794,11 @@ body.fleur-epub-mobile .fleur-epub-appear--sheet {
 	width: auto;
 	max-width: none;
 	max-height: 62vh;
+	max-height: 62dvh;
 	overflow-y: auto;
 	-webkit-overflow-scrolling: touch;
+	overscroll-behavior: contain;
+	touch-action: pan-y;
 	border-radius: 14px;
 	box-shadow: 0 6px 28px rgba(0, 0, 0, 0.25);
 }
@@ -3820,6 +3837,106 @@ body.fleur-epub-mobile .fleur-epub-shelf-card-pct {
 	white-space: nowrap;
 	box-shadow: 0 4px 18px rgba(0, 0, 0, 0.14);
 	pointer-events: none;
+}
+
+/* ── 移动端字体选择浮层（替代原生 select：Android 平板 WebView 原生下拉不可控） ── */
+body.fleur-epub-mobile .fleur-epub-fontdd-trigger.is-mobile {
+	height: 34px;
+	padding: 0 10px;
+	font-size: 13.5px;
+	border-radius: 8px;
+	-webkit-tap-highlight-color: transparent;
+}
+body.fleur-epub-mobile .fleur-epub-fontpick-backdrop {
+	position: fixed;
+	top: 0;
+	right: 0;
+	bottom: 0;
+	left: 0;
+	z-index: 10060;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 16px;
+	background: rgba(0, 0, 0, 0.38);
+	overscroll-behavior: contain;
+}
+body.fleur-epub-mobile .fleur-epub-fontpick {
+	display: flex;
+	flex-direction: column;
+	width: 100%;
+	max-width: 440px;
+	max-height: 78vh;
+	max-height: 78dvh;
+	background: var(--background-primary);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 14px;
+	box-shadow: 0 12px 40px rgba(0, 0, 0, 0.28);
+	overflow: hidden;
+}
+body.fleur-epub-mobile .fleur-epub-fontpick-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex: 0 0 auto;
+	padding: 10px 10px 10px 16px;
+	border-bottom: 1px solid var(--background-modifier-border);
+}
+body.fleur-epub-mobile .fleur-epub-fontpick-title {
+	font-size: 14px;
+	font-weight: 600;
+	color: var(--text-normal);
+}
+body.fleur-epub-mobile .fleur-epub-fontpick-close {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 34px;
+	height: 34px;
+	border-radius: 8px;
+	color: var(--text-muted);
+	cursor: pointer;
+	-webkit-tap-highlight-color: transparent;
+}
+body.fleur-epub-mobile .fleur-epub-fontpick-close:active {
+	background: var(--background-modifier-hover);
+}
+body.fleur-epub-mobile .fleur-epub-fontpick-list {
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow-y: auto;
+	-webkit-overflow-scrolling: touch;
+	touch-action: pan-y;
+	overscroll-behavior: contain;
+	padding: 4px 8px 10px;
+}
+body.fleur-epub-mobile .fleur-epub-fontpick-group {
+	padding: 10px 10px 4px;
+	font-size: 11.5px;
+	font-weight: 600;
+	letter-spacing: 0.02em;
+	color: var(--text-muted);
+}
+body.fleur-epub-mobile .fleur-epub-fontpick-item {
+	display: flex;
+	align-items: center;
+	min-height: 42px;
+	padding: 8px 10px;
+	border-radius: 8px;
+	font-size: 14px;
+	line-height: 1.35;
+	color: var(--text-normal);
+	word-break: break-word;
+	cursor: pointer;
+	-webkit-tap-highlight-color: transparent;
+}
+body.fleur-epub-mobile .fleur-epub-fontpick-item:active {
+	background: var(--background-modifier-hover);
+}
+body.fleur-epub-mobile .fleur-epub-fontpick-item.is-active {
+	color: var(--interactive-accent);
+	font-weight: 600;
+	background: var(--background-modifier-hover);
 }
 
 

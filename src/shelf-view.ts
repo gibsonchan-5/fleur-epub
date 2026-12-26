@@ -6,7 +6,9 @@
 import { ItemView, WorkspaceLeaf, Notice, TFile, debounce } from 'obsidian';
 import type FleurEpubPlugin from './main';
 import { resolveAnnotationColor } from './reader-view';
-import { compare as CFIcompare } from '../vendor/foliate-js/epubcfi.js';
+import type { EpubReaderView } from './reader-view';
+import { annotationLocationPath, formatLocationPath, groupAnnotationsByLocation } from './annotation-location';
+import { sortAnnotationsForDisplay } from './annotation-order';
 import { AIService } from './ai-service';
 import { resolveSystemPrompt } from './ai-prompts';
 import { cleanAnnotationText, stripAnnotationHeader } from './text-utils';
@@ -71,18 +73,6 @@ function normalizeWhitespace(s: string): string {
 	return s.replace(/\s+/g, ' ').trim();
 }
 
-// ── 批注「行文顺序」比较：复用 vendored foliate-js 的 CFI compare ──
-// 该实现按 EPUB CFI 规范逐级比较路径步进与偏移，范围 CFI 会先折算起点再比较，即文档位置先后。
-
-/** 按文档位置比较两条 CFI（负 = a 在前，正 = b 在前；解析失败视为相等，保持原序） */
-function compareAnnotationCfi(a: string, b: string): number {
-	try {
-		return CFIcompare(a, b);
-	} catch {
-		return 0;
-	}
-}
-
 export class ShelfView extends ItemView {
 	private mode: 'shelf' | 'book' = 'shelf';
 	private tab: Tab = 'ann';
@@ -109,6 +99,8 @@ export class ShelfView extends ItemView {
 	private recentWarm = false;
 	/** 渲染序号：异步定序期间又来了新的渲染请求时，旧的那次作废 */
 	private shelfPaintSeq = 0;
+	/** 批注 tab 渲染序号：异步解析归属路径期间又触发重绘时，旧的那次作废 */
+	private annRenderSeq = 0;
 
 	constructor(leaf: WorkspaceLeaf, private plugin: FleurEpubPlugin) {
 		super(leaf);
@@ -474,6 +466,7 @@ export class ShelfView extends ItemView {
 	private renderAnnotations(): void {
 		const reader = this.plugin.getActiveReader();
 		const list = reader?.getAnnotations() ?? [];
+		const seq = ++this.annRenderSeq;
 
 		// 面板头：标题 + 数量徽章 + 导出笔记
 		const head = createDiv('fleur-epub-ann-panel-head');
@@ -499,26 +492,44 @@ export class ShelfView extends ItemView {
 			this.emptyEl.setText('还没有批注。\n在正文里划选文字，用工具条上的色点高亮、✎ 写批注。');
 			return;
 		}
+		if (!reader) return;
+		void this.paintAnnotationList(seq, reader, list);
+	}
 
-		// 按章节分组（组序 = 首条批注出现顺序；对位 fleur-pdf 的按页分组）
-		const grouped = new Map<string, EpubAnnotation[]>();
-		for (const ann of list) {
-			const key = ann.chapterLabel?.trim() || '未命名章节';
-			if (!grouped.has(key)) grouped.set(key, []);
-			grouped.get(key)!.push(ann);
-		}
+	/** 批注列表落笔：先解析归属路径（合集子书 → 章节），再按完整路径分组（组序 = 首条批注出现顺序） */
+	private async paintAnnotationList(seq: number, reader: EpubReaderView, list: EpubAnnotation[]): Promise<void> {
+		const display = reader.getDisplayText();
+		const located = await Promise.all(list.map(async (ann) => {
+			let path: string[] = [];
+			try {
+				path = await reader.resolveAnnotationLocation(ann);
+			} catch {
+				path = annotationLocationPath(ann);
+			}
+			if (!path.length) path = annotationLocationPath(ann);
+			return { path, ann };
+		}));
+		// 过期渲染（期间又重绘 / 切 tab / 切书）直接丢弃
+		if (seq !== this.annRenderSeq || this.mode !== 'book' || this.tab !== 'ann') return;
+		if (this.plugin.getActiveReader() !== reader || reader.getDisplayText() !== display) return;
+		if (!this.listEl.isConnected) return;
 
-		for (const [chapter, items] of grouped) {
+		// 同名章节在不同子书里不再合并（分组键用完整路径；与移动端批注 sheet / 导出共用口径）
+		const grouped = groupAnnotationsByLocation(
+			located.map(({ path, ann }) => ({ path, item: ann })),
+			'未命名章节',
+		);
+
+		for (const { path, items } of grouped) {
 			const section = createDiv('fleur-epub-ann-section');
 			const tag = createDiv('fleur-epub-ann-section-tag');
-			tag.setText(chapter);
+			tag.setText(formatLocationPath(path, '未命名章节'));
 			section.appendChild(tag);
 			// 组内排序：行文顺序（CFI 在正文中的位置）/ 批注时间（设置可选，默认时间）
 			const byDocument = (this.plugin.settings.annotationSort ?? 'time') === 'document';
-			items
-				.slice()
-				.sort((a, b) => (byDocument ? compareAnnotationCfi(a.cfi, b.cfi) : a.createdAt - b.createdAt))
-				.forEach((ann) => this.renderAnnotationCard(section, ann));
+			for (const ann of sortAnnotationsForDisplay(items, byDocument)) {
+				this.renderAnnotationCard(section, ann);
+			}
 			this.listEl.appendChild(section);
 		}
 	}
@@ -651,7 +662,7 @@ export class ShelfView extends ItemView {
 
 		if (mdComment) {
 			// 渲染完成才知道真实高度，折叠判定放到 resolve 之后
-			void renderAnnotationContent(text, raw, this, this.app).then(applyClamp);
+			void renderAnnotationContent(text, raw, this, this.app, this.plugin.settings.allowRemoteImages === true).then(applyClamp);
 		} else {
 			text.textContent = cleanAnnotationText(normalizeWhitespace(raw));
 			window.requestAnimationFrame(applyClamp);

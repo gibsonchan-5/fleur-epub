@@ -5,14 +5,20 @@
 //   · 普通手写批注不能被误判（否则换行被 Markdown 合并、星号被吃掉）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { JSDOM } from 'jsdom';
 
 import {
+	blockRemoteImagesInDom,
 	cleanAnnotationText,
+	csvEscapeCell,
 	escapeHtmlText,
 	hasMarkdownSyntax,
+	isSafeCustomBgUri,
+	sanitizeCssFontStack,
 	sanitizeExportFileName,
 	sanitizeVaultFolder,
 	stripMarkdown,
+	stripRemoteMarkdownImages,
 } from '../src/text-utils.ts';
 
 /** 虚构样本（不取自任何真实笔记）：标题 + 加粗 + 引用 + 列表 + 表格 + 分割线 */
@@ -97,4 +103,51 @@ test('sanitizeVaultFolder：只保留 vault 内相对路径段', () => {
 	assert.equal(sanitizeVaultFolder('C:\\temp\\x'), 'temp/x');
 	assert.equal(sanitizeVaultFolder('a//./b/../c'), 'a/b/c');
 	assert.equal(sanitizeVaultFolder('  '), '');
+});
+
+
+test('isSafeCustomBgUri：仅认可光栅图 base64 data URI，阻断 CSS 注入载荷', () => {
+	assert.equal(isSafeCustomBgUri('data:image/jpeg;base64,/9j/4AAQSkZJRg=='), true);
+	assert.equal(isSafeCustomBgUri('data:image/png;base64,iVBORw0KGgo='), true);
+	assert.equal(isSafeCustomBgUri('data:image/svg+xml;base64,PHN2Zz4='), false);
+	assert.equal(isSafeCustomBgUri('data:image/jpeg;base64,abc");} body{display:none}'), false);
+	assert.equal(isSafeCustomBgUri('https://evil.example/bg.jpg'), false);
+	assert.equal(isSafeCustomBgUri(''), false);
+});
+
+test('sanitizeCssFontStack：阻断声明/规则逃逸，保留合法字体栈', () => {
+	assert.equal(sanitizeCssFontStack('"Songti SC", "STSong", serif'), '"Songti SC", "STSong", serif');
+	assert.ok(!sanitizeCssFontStack('"A";} body{display:none}').includes(';'));
+	assert.ok(!sanitizeCssFontStack('"A"}; body{color:red').includes('}'));
+	assert.ok(!sanitizeCssFontStack('url(https://evil.example/x)').includes('('));
+	assert.equal(sanitizeCssFontStack(''), '"Songti SC", "STSong", "SimSun", serif');
+});
+
+test('stripRemoteMarkdownImages：降级远程图片语法，保留本地与普通链接', () => {
+	const md = '图 ![封面](https://evil.example/p.png) 与 ![本地](data:image/png;base64,abc) 与 [链接](https://example.com)';
+	const out = stripRemoteMarkdownImages(md);
+	assert.ok(out.includes('[已拦截远程图片：封面]'));
+	assert.ok(!out.includes('evil.example/p.png'));
+	assert.ok(out.includes('![本地](data:image/png;base64,abc)'));
+	assert.ok(out.includes('[链接](https://example.com)'));
+});
+
+test('blockRemoteImagesInDom：远程 <img> 替换为占位文本，本地图片保留', () => {
+	const dom = new JSDOM('<!doctype html><body><div id="r"><img src="https://evil.example/x.png" alt="追踪"><img src="data:image/png;base64,abc"></div></body>');
+	const doc = dom.window.document;
+	const root = doc.getElementById('r') as unknown as HTMLElement;
+	blockRemoteImagesInDom(root);
+	const imgs = root.querySelectorAll('img');
+	assert.equal(imgs.length, 1);
+	assert.equal(imgs[0].getAttribute('src'), 'data:image/png;base64,abc');
+	assert.ok(root.textContent?.includes('[已拦截远程图片：追踪]'));
+});
+
+test('csvEscapeCell：防公式注入并正确转义引号/逗号', () => {
+	assert.equal(csvEscapeCell('=cmd|calc'), "'=cmd|calc");
+	assert.equal(csvEscapeCell('+1'), "'+1");
+	assert.equal(csvEscapeCell('@x'), "'@x");
+	assert.equal(csvEscapeCell('a,b'), '"a,b"');
+	assert.equal(csvEscapeCell('a"b'), '"a""b"');
+	assert.equal(csvEscapeCell('普通释义'), '普通释义');
 });

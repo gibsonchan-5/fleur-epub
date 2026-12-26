@@ -6,7 +6,7 @@
 // 渲染失败一律回退纯文本，绝不把异常抛到批注 UI 上。
 
 import { MarkdownRenderer, type App, type Component } from 'obsidian';
-import { hasMarkdownSyntax } from './text-utils';
+import { hasMarkdownSyntax, blockRemoteImagesInDom } from './text-utils';
 
 /** 容器是否需要按 Markdown 渲染（供调用方决定折叠策略） */
 export function isMarkdownComment(comment: string): boolean {
@@ -24,6 +24,7 @@ export function renderAnnotationContent(
 	comment: string,
 	component: Component,
 	app: App,
+	allowRemoteImages = false,
 ): Promise<void> {
 	const md = (comment ?? '').trim();
 	if (!isMarkdownComment(md)) {
@@ -31,7 +32,9 @@ export function renderAnnotationContent(
 		return Promise.resolve();
 	}
 	el.addClass('fleur-epub-md');
-	return MarkdownRenderer.render(app, md, el, '', component).catch(() => {
+	return MarkdownRenderer.render(app, md, el, '', component).then(() => {
+		if (!allowRemoteImages) blockRemoteImagesInDom(el);
+	}).catch(() => {
 		el.removeClass('fleur-epub-md');
 		el.setText(md);
 	});

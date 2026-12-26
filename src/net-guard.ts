@@ -66,7 +66,7 @@ export function checkAiRequestEndpoint(opts: {
 		return {
 			ok: false,
 			error: 'AI 接口地址与 API Key 绑定的主机不一致，为保护密钥已拒绝发送请求。'
-				+ '若你并未修改过 Base URL，请勿继续；确认要更换端点，请到设置里重新保存 Base URL 或 API Key 以完成绑定。',
+				+ '若你并未修改过 Base URL，请勿继续；确认要更换端点，请到设置里重新保存 Base URL 以完成绑定（填写密钥不会自动认可未绑定地址）。',
 		};
 	}
 	return ep;
@@ -143,7 +143,7 @@ export function checkTtsRequestEndpoint(opts: {
 		return {
 			ok: false,
 			error: '朗读接口地址与密钥绑定的主机不一致，为保护密钥已拒绝发送请求。'
-				+ '若你并未修改过接口地址，请勿继续；确认要更换端点，请到设置里重新保存该提供商的接口地址或密钥以完成绑定。',
+				+ '若你并未修改过接口地址，请勿继续；确认要更换端点，请到设置里重新保存该提供商的接口地址以完成绑定（填写密钥不会自动认可未绑定地址）。',
 		};
 	}
 	return ep;

@@ -6,7 +6,6 @@ import { BookStore, computeFingerprint, isMainDataFileName, type BookData } from
 import { CoverCache } from './cover-cache';
 import { DEFAULT_SETTINGS, FleurEpubSettingTab, type FleurEpubSettings } from './settings';
 import { migrateLegacyDeepSeekModel } from './deepseek-model';
-import { loadBoundAiKeyHost, saveBoundAiKeyHost, validateAiEndpoint, loadBoundTtsKeyHost, saveBoundTtsKeyHost } from './net-guard';
 import { getFleurDictBridge, queryMeaning, type FleurDictBridge } from './dict-bridge';
 import { EpubReaderView, VIEW_TYPE_EPUB } from './reader-view';
 import { ShelfView, VIEW_TYPE_SHELF } from './shelf-view';
@@ -487,17 +486,6 @@ export default class FleurEpubPlugin extends Plugin {
 					baseUrl: this.settings.ttsOnlineBaseUrl,
 					model: this.settings.ttsOnlineModel,
 				});
-			}
-		}
-		// API Key 主机绑定（设备本地 localStorage，不随 vault 同步）：首次运行时记录当前端点主机
-		if (!loadBoundAiKeyHost()) {
-			const ep = validateAiEndpoint(this.settings.baseUrl);
-			if (ep.ok) saveBoundAiKeyHost(ep.host);
-		}
-		for (const provider of Object.keys(TTS_PROVIDERS)) {
-			if (!loadBoundTtsKeyHost(provider)) {
-				const ep = validateAiEndpoint(providerConfig(this.settings, provider).baseUrl);
-				if (ep.ok) saveBoundTtsKeyHost(provider, ep.host);
 			}
 		}
 		if (secretState.migrated.length > 0) {

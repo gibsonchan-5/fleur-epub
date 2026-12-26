@@ -20,6 +20,7 @@ import { isMobileUI } from './platform';
 import { BAR_HIDE_DELAY, isReaderFocusActive, shouldHideBarAfterLeave, toggleReaderFocus } from './focus';
 import { outerGapAttrs } from './outer-gap';
 import { spacingCss, LETTER_SPACING_DEFAULT, LETTER_SPACING_MAX, WORD_SPACING_DEFAULT, WORD_SPACING_MIN, WORD_SPACING_MAX } from './spacing';
+import { isSafeCustomBgUri, sanitizeCssFontStack } from './text-utils';
 import { MobileChrome } from './mobile-chrome';
 import { matchCatalogFont, FONT_CATALOG } from './font-library';
 import { getFleurDictBridge, isDictWord, type FleurDictBridge } from './dict-bridge';
@@ -29,6 +30,7 @@ import { ReaderTTS } from './tts';
 import { TTSPlayerModal } from './tts-player';
 import { cleanTextWithFootnoteRefs, collectFootnoteRefsInRange, excludeFootnoteRectsFromRange, getRangeTextWithout } from './footnote-clean';
 import { extractFootnoteText, isBackReference, isFootnoteLink, normalizeFootnoteTarget } from './footnote-core';
+import { BookLocationResolver, annotationLocationPath, cleanLocationPath, type LocationBookLike } from './annotation-location';
 import '../vendor/foliate-js/view.js';
 
 export const VIEW_TYPE_EPUB = 'fleur-epub-view';
@@ -269,6 +271,9 @@ export class EpubReaderView extends FileView {
 	private selSnapshotClean = '';
 	/** 旧批注引文展示文本缓存（按 CFI 动态剔除注码，不改存储、不影响同步） */
 	private annQuoteCache = new Map<string, { sig: string; text: string }>();
+	/** 批注归属路径解析器与缓存（按书懒建；resetBookScopedState 清空） */
+	private locationResolver: BookLocationResolver | null = null;
+	private annLocationCache = new Map<string, { sig: string; path: string[] }>();
 	/** 书籍代际：切书/卸载时递增，旧的异步解析结果不得写回新书的缓存或界面 */
 	private bookEpoch = 0;
 	/**
@@ -1390,9 +1395,10 @@ export class EpubReaderView extends FileView {
 		return this.getCustomBgAt(this.plugin.settings.customBgIdx);
 	}
 
-	/** 指定槽位的自定义背景图（data URI；'' = 空槽） */
+	/** 指定槽位的自定义背景图（data URI；'' = 空槽/非法值） */
 	getCustomBgAt(slot: number): string {
-		return this.plugin.settings.customBgs[slot] ?? '';
+		const raw = this.plugin.settings.customBgs[slot] ?? '';
+		return isSafeCustomBgUri(raw) ? raw : '';
 	}
 
 	/** 当前激活的自定义背景槽位（0 / 1） */
@@ -1750,9 +1756,10 @@ export class EpubReaderView extends FileView {
 			}
 `
 			: '';
-		const bodyFont = s.fontFamily || this.resolveDefaultFont();
+		const rawBodyFont = s.fontFamily || this.resolveDefaultFont();
+		const bodyFont = sanitizeCssFontStack(rawBodyFont);
 		// 跟随 Obsidian 时须把宿主 @font-face 一并注入，iframe 内才有字体本体可用
-		let fontFaces = s.fontFamily ? '' : this.collectFontFaceCss(bodyFont);
+		let fontFaces = s.fontFamily ? '' : this.collectFontFaceCss(rawBodyFont);
 		// 在线字体库字体：iframe 是 srcdoc（opaque origin），app:// URL 不可靠，
 		// 沿用 base64 data URI 管线注入 @font-face（见 font-library.ts）。
 		// 首次未命中缓存时后台加载、就绪后重排（期间先按栈回退段渲染）。
@@ -2350,6 +2357,67 @@ export class EpubReaderView extends FileView {
 		return text;
 	}
 
+	/** 当前书的归属路径解析器（按书懒建；切书时在 resetBookScopedState 置空） */
+	private getLocationResolver(): BookLocationResolver | null {
+		const view = this.foliateView as { book?: LocationBookLike | null } | null;
+		const book: LocationBookLike | null = view?.book ?? null;
+		if (!view || !book) return null;
+		if (this.locationResolver) return this.locationResolver;
+		const epoch = this.bookEpoch;
+		const metaTitle = typeof book.metadata?.title === 'string' ? book.metadata.title : '';
+		this.locationResolver = new BookLocationResolver({
+			book,
+			bookTitle: metaTitle || this.bookData?.book?.title || '',
+			getDoc: async (index: number) => {
+				if (this.bookEpoch !== epoch || this.foliateView !== view) return null;
+				const doc = await this.getSectionDoc(index);
+				return this.bookEpoch === epoch && this.foliateView === view ? doc : null;
+			},
+		});
+		return this.locationResolver;
+	}
+
+	/**
+	 * 批注归属路径（子书/分卷 → 章节）：
+	 * 优先用创建时存下的 tocPath；老批注按 CFI 动态解析并缓存；失败回退 chapterLabel。
+	 * 纯展示/导出行为，不写回 bookData，不改 CFI，不影响多端合并同步。
+	 */
+	async resolveAnnotationLocation(
+		ann: EpubAnnotation,
+		opts: { scanPrior?: boolean } = {},
+	): Promise<string[]> {
+		if (!ann) return [];
+		const stored = Array.isArray(ann.tocPath)
+			? cleanLocationPath(ann.tocPath.filter((x): x is string => typeof x === 'string'))
+			: [];
+		if (stored.length) return stored;
+		const scanPrior = opts.scanPrior !== false;
+		const cacheKey = ann.id || ann.cfi;
+		const cached = this.annLocationCache.get(cacheKey);
+		if (cached && cached.sig === ann.cfi) return cached.path;
+		const epoch = this.bookEpoch;
+		let path: string[] = [];
+		try {
+			const resolved = await this.resolveAnnotationRangeByCfi(ann.cfi);
+			if (epoch !== this.bookEpoch) return annotationLocationPath(ann);
+			if (resolved) {
+				const resolver = this.getLocationResolver();
+				if (resolver) path = await resolver.resolve(resolved.index, resolved.range, scanPrior);
+			}
+		} catch {
+			path = [];
+		}
+		if (epoch !== this.bookEpoch) return annotationLocationPath(ann);
+		path = cleanLocationPath(path);
+		if (!path.length) path = annotationLocationPath(ann);
+		// 跳过快路径扫描的结果不缓存完整口径：导出/列表再按完整规则解析
+		if (path.length && scanPrior) {
+			if (this.annLocationCache.size >= 300) this.annLocationCache.clear();
+			this.annLocationCache.set(cacheKey, { sig: ann.cfi, path });
+		}
+		return path;
+	}
+
 	/** 捕获当前选区的 CFI 锚点（打开 AI 面板前快照，供「写入批注」延迟落点） */
 	private captureSelectionAnchor(): { cfi: string; text: string } | null {
 		const doc = this.currentSelDoc;
@@ -2405,6 +2473,14 @@ export class EpubReaderView extends FileView {
 			if (res?.label) ann.chapterLabel = res.label;
 		} catch (err) {
 			console.warn('[FleurEPUB] 标注绘制失败', err);
+		}
+		try {
+			// 快速解析归属路径（不跨章扫描，避免创建批注时解析大量章节文档阻塞落盘）；
+			// 只有拿到多级路径（合集：子书 → 章节）才落库，单级留给导出/列表按 CFI 完整解析
+			const location = await this.resolveAnnotationLocation(ann, { scanPrior: false });
+			if (location.length >= 2) ann.tocPath = location;
+		} catch {
+			/* 归属解析失败不影响批注创建 */
 		}
 		this.saveBookData();
 		this.plugin.notifyAnnotationsChanged();
@@ -2815,13 +2891,18 @@ export class EpubReaderView extends FileView {
 		const fontRow = mkRow('字体');
 		const fontSel = fontRow.createEl('select', 'fleur-epub-appear-select dropdown');
 		// 桌面端自绘下拉：原生 select 的弹出方向由系统决定（面板靠下时菜单向上弹，反直觉），
-		// 自绘列表默认向下展开（下方空间不足才向上翻折）。移动端保留原生 select（iOS 走
-		// 系统滚轮选择器，是移动端惯例）。
+		// 自绘列表默认向下展开（下方空间不足才向上翻折）。移动端不再用原生 select
+		// （Android 平板 WebView 的系统下拉无法滚动/点选失效），改用页内浮层选择器。
 		const useFontDD = !isMobileUI(this.plugin);
 		let ddTrigger: HTMLElement | null = null;
 		let ddPopup: HTMLElement | null = null;
 		let ddDismiss: ((ev: Event) => void) | null = null;
 		let ddTip: HTMLElement | null = null;
+		// 移动端自绘字体选择浮层（挂 body）：原生 select 在 Android 平板 WebView 上
+		// 弹层方向/滚动/点选都不可控（横屏列表滚不动、竖屏选中不生效），改为页内浮层
+		let mobileFontTrigger: HTMLElement | null = null;
+		let mobileFontPicker: HTMLElement | null = null;
+		let syncMobileFontPicker: (() => void) | null = null;
 		const hideFontTip = () => {
 			ddTip?.remove();
 			ddTip = null;
@@ -2856,6 +2937,15 @@ export class EpubReaderView extends FileView {
 				ddDismiss = null;
 			}
 			ddTrigger?.removeClass('is-open');
+		};
+		const closeMobileFontPicker = () => {
+			syncMobileFontPicker = null;
+			if (mobileFontPicker) {
+				mobileFontPicker.remove();
+				mobileFontPicker = null;
+			}
+			mobileFontTrigger?.removeClass('is-open');
+			mobileFontTrigger?.setAttribute('aria-expanded', 'false');
 		};
 		const fillFontOptions = () => {
 			fontSel.empty();
@@ -2900,11 +2990,13 @@ export class EpubReaderView extends FileView {
 				fontSel.appendChild(opt);
 			}
 			fontSel.value = s.fontFamily;
-			// 桌面端自绘下拉：选项重建后同步触发器文字与高亮
-			if (useFontDD && ddTrigger) {
+			// 自绘触发器（桌面下拉 / 移动端浮层）：选项重建后同步按钮文字
+			if (ddTrigger) {
 				const sel = fontSel.selectedOptions[0];
 				ddTrigger.querySelector('.fleur-epub-fontdd-text')?.setText(sel?.textContent ?? '');
 			}
+			// 移动端浮层正打开时（如下载状态刷新后重填选项）同步重建列表
+			syncMobileFontPicker?.();
 		};
 		fillFontOptions();
 		// 面板打开时后台刷新已下载状态（下载/删除后标注同步），完成后重填选项刷新标注
@@ -2918,7 +3010,7 @@ export class EpubReaderView extends FileView {
 				const prev = s.fontFamily;
 				fillFontOptions();
 				fontSel.value = v; // 下载期间保持选中该项（显示「下载中…」）
-				if (useFontDD && ddTrigger) {
+				if (ddTrigger) {
 					const sel = fontSel.selectedOptions[0];
 					ddTrigger.querySelector('.fleur-epub-fontdd-text')?.setText(sel?.textContent ?? '');
 				}
@@ -2941,6 +3033,42 @@ export class EpubReaderView extends FileView {
 		fontSel.addEventListener('change', () => {
 			void applyFontValue(fontSel.value);
 		});
+		// 字体选项列表（桌面自绘下拉 / 移动端浮层共用）：从原生 select 的选项树重建
+		const populateFontList = (
+			container: HTMLElement,
+			cls: { group: string; item: string },
+			withTip: boolean,
+			onPick: () => void,
+		) => {
+			container.empty();
+			const addOpt = (opt: HTMLOptionElement) => {
+				const item = container.createDiv(cls.item);
+				item.setAttribute('role', 'option');
+				item.setAttribute('aria-selected', opt.value === fontSel.value ? 'true' : 'false');
+				item.setText(opt.textContent ?? '');
+				if (withTip) {
+					// 截断时悬停浮出全称（自绘 tip，见 showFontTip）
+					item.addEventListener('mouseenter', () => showFontTip(item, opt.textContent ?? ''));
+					item.addEventListener('mouseleave', hideFontTip);
+				}
+				if (opt.value === fontSel.value) item.addClass('is-active');
+				item.addEventListener('click', (ev) => {
+					ev.stopPropagation();
+					onPick();
+					void applyFontValue(opt.value);
+				});
+			};
+			for (const child of Array.from(fontSel.children)) {
+				if (child instanceof HTMLOptGroupElement) {
+					container.createDiv(cls.group).setText(child.label);
+					for (const opt of Array.from(child.children)) {
+						if (opt instanceof HTMLOptionElement) addOpt(opt);
+					}
+				} else if (child instanceof HTMLOptionElement) {
+					addOpt(child);
+				}
+			}
+		};
 		// 桌面端：构建自绘下拉触发器（替代原生 select 的弹出方向）
 		if (useFontDD) {
 			const trigger = fontRow.createDiv('fleur-epub-fontdd-trigger');
@@ -2970,29 +3098,12 @@ export class EpubReaderView extends FileView {
 				closeFontDD();
 				const popup = trigger.createDiv('fleur-epub-fontdd-popup');
 				popup.setAttribute('role', 'listbox');
-				const addOpt = (opt: HTMLOptionElement) => {
-					const item = popup.createDiv('fleur-epub-fontdd-item');
-					item.setText(opt.textContent ?? '');
-					// 截断时悬停浮出全称（自绘 tip，见 showFontTip）
-					item.addEventListener('mouseenter', () => showFontTip(item, opt.textContent ?? ''));
-					item.addEventListener('mouseleave', hideFontTip);
-					if (opt.value === fontSel.value) item.addClass('is-active');
-					item.addEventListener('click', (ev) => {
-						ev.stopPropagation();
-						closeFontDD();
-						void applyFontValue(opt.value);
-					});
-				};
-				for (const child of Array.from(fontSel.children)) {
-					if (child instanceof HTMLOptGroupElement) {
-						popup.createDiv('fleur-epub-fontdd-group').setText(child.label);
-						for (const opt of Array.from(child.children)) {
-							if (opt instanceof HTMLOptionElement) addOpt(opt);
-						}
-					} else if (child instanceof HTMLOptionElement) {
-						addOpt(child);
-					}
-				}
+				populateFontList(
+					popup,
+					{ group: 'fleur-epub-fontdd-group', item: 'fleur-epub-fontdd-item' },
+					true,
+					closeFontDD,
+				);
 				// 方向：默认向下（用户预期）；下方空间不足且上方更宽裕才向上翻折
 				const rect = trigger.getBoundingClientRect();
 				if (window.innerHeight - rect.bottom < 280 && rect.top > 320) popup.addClass('is-up');
@@ -3010,6 +3121,81 @@ export class EpubReaderView extends FileView {
 				ddDismiss = dismiss;
 				document.addEventListener('pointerdown', dismiss, true);
 				document.addEventListener('keydown', dismiss, true);
+			});
+		} else {
+			// 移动端：页内浮层字体选择器（替代原生 select）：
+			// 独立滚动容器 + 大触控目标，横竖屏都能稳定滚动与点选；
+			// 原生 select 在 Android 平板 WebView 上会因系统弹层截获/不刷新而滚动失效或选中不生效。
+			const trigger = fontRow.createDiv('fleur-epub-fontdd-trigger is-mobile');
+			trigger.setAttribute('role', 'button');
+			trigger.setAttribute('aria-label', '选择字体');
+			trigger.setAttribute('aria-haspopup', 'dialog');
+			trigger.setAttribute('aria-expanded', 'false');
+			trigger.setAttribute('tabindex', '0');
+			trigger.createSpan('fleur-epub-fontdd-text');
+			const caret = trigger.createSpan('fleur-epub-fontdd-caret');
+			setIcon(caret, 'chevron-down');
+			ddTrigger = trigger;
+			mobileFontTrigger = trigger;
+			const sel0 = fontSel.selectedOptions[0];
+			trigger.querySelector('.fleur-epub-fontdd-text')?.setText(sel0?.textContent ?? '');
+			fontSel.addClass('fleur-epub-fontdd-hidden');
+
+			const openMobileFontPicker = () => {
+				closeFontDD();
+				closeMobileFontPicker();
+				// 打开前重填一次：下载状态变化后标签保持最新
+				fillFontOptions();
+				const backdrop = document.body.createDiv('fleur-epub-fontpick-backdrop');
+				const dialog = backdrop.createDiv('fleur-epub-fontpick');
+				dialog.setAttribute('role', 'dialog');
+				dialog.setAttribute('aria-modal', 'true');
+				dialog.setAttribute('aria-label', '选择字体');
+				const header = dialog.createDiv('fleur-epub-fontpick-header');
+				header.createSpan('fleur-epub-fontpick-title').setText('选择字体');
+				const closeBtn = header.createSpan('fleur-epub-fontpick-close');
+				closeBtn.setAttribute('role', 'button');
+				closeBtn.setAttribute('aria-label', '关闭');
+				setIcon(closeBtn, 'x');
+				closeBtn.addEventListener('click', (ev) => {
+					ev.stopPropagation();
+					closeMobileFontPicker();
+				});
+				const list = dialog.createDiv('fleur-epub-fontpick-list');
+				list.setAttribute('role', 'listbox');
+				list.setAttribute('aria-label', '字体列表');
+				const paint = () => populateFontList(
+					list,
+					{ group: 'fleur-epub-fontpick-group', item: 'fleur-epub-fontpick-item' },
+					false,
+					closeMobileFontPicker,
+				);
+				paint();
+				// 点背景关闭（点卡片内部不关）
+				backdrop.addEventListener('click', (ev) => {
+					if (ev.target === backdrop) closeMobileFontPicker();
+				});
+				mobileFontPicker = backdrop;
+				// 打开期间如选项刷新（下载完成/失败、扫描本机），重建列表保持同步
+				syncMobileFontPicker = () => {
+					if (mobileFontPicker) paint();
+				};
+				trigger.addClass('is-open');
+				trigger.setAttribute('aria-expanded', 'true');
+			};
+			trigger.addEventListener('click', (e) => {
+				e.stopPropagation();
+				if (mobileFontPicker) {
+					closeMobileFontPicker();
+					return;
+				}
+				openMobileFontPicker();
+			});
+			trigger.addEventListener('keydown', (e) => {
+				if (e.key !== 'Enter' && e.key !== ' ') return;
+				e.preventDefault();
+				if (mobileFontPicker) closeMobileFontPicker();
+				else openMobileFontPicker();
 			});
 		}
 		const scanBtn = fontRow.createEl('button', 'fleur-epub-appear-mini');
@@ -3238,16 +3424,24 @@ export class EpubReaderView extends FileView {
 			});
 		}
 
-		// 外点 / Esc 关闭（面板内交互不关闭）
+		// 外点 / Esc 关闭（面板内交互不关闭；移动端字体浮层内的操作也不算外点）
 		const outside = (e: MouseEvent) => {
-			if (!panel.contains(e.target as Node) && e.target !== anchor) this.closeAppearancePanel();
+			const target = e.target as Node;
+			if (mobileFontPicker && mobileFontPicker.contains(target)) return;
+			if (!panel.contains(target) && e.target !== anchor) this.closeAppearancePanel();
 		};
 		const esc = (e: KeyboardEvent) => {
-			if (e.key === 'Escape') this.closeAppearancePanel();
+			if (e.key !== 'Escape') return;
+			// 有字体浮层先收浮层，再按一次才收整个面板
+			if (mobileFontPicker) closeMobileFontPicker();
+			else this.closeAppearancePanel();
 		};
 		this.appearPanelClose = () => {
 			document.removeEventListener('mousedown', outside, true);
 			document.removeEventListener('keydown', esc, true);
+			closeMobileFontPicker();
+			closeFontDD();
+			hideFontTip();
 		};
 		window.setTimeout(() => {
 			document.addEventListener('mousedown', outside, true);
@@ -3336,7 +3530,7 @@ export class EpubReaderView extends FileView {
 		// 内容区：AI 批注是 Markdown → 富文本渲染 + 限高滚动；手写批注保持纯文本（120 字截断 + 展开切换）
 		const content = pop.createDiv('fleur-epub-annview-text');
 		if (mdComment) {
-			void renderAnnotationContent(content, comment, this, this.app).then(() => {
+			void renderAnnotationContent(content, comment, this, this.app, this.plugin.settings.allowRemoteImages === true).then(() => {
 				if (pop.isConnected) this.placeAnnPopup(pop, host.x, host.y);
 			});
 		} else {
@@ -3556,7 +3750,7 @@ export class EpubReaderView extends FileView {
 		const comment = mdComment ? raw : cleanAnnotationText(raw);
 		const content = pop.createDiv('fleur-epub-annview-text');
 		if (mdComment) {
-			void renderAnnotationContent(content, comment, this, this.app).then(() => {
+			void renderAnnotationContent(content, comment, this, this.app, this.plugin.settings.allowRemoteImages === true).then(() => {
 				// 渲染完成才知道真实高度，重新贴一次锚点，避免长批注出屏
 				if (pop.isConnected) this.placeAnnPopup(pop, hostX, hostY);
 			});
@@ -3972,6 +4166,8 @@ export class EpubReaderView extends FileView {
 		this.bookEpoch++;
 		this.fnDocCache.clear();
 		this.annQuoteCache.clear();
+		this.locationResolver = null;
+		this.annLocationCache.clear();
 		this.selSnapshot = '';
 		this.selSnapshotClean = '';
 	}

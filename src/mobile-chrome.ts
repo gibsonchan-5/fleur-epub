@@ -11,6 +11,9 @@ import type { EpubReaderView } from './reader-view';
 import type { ReaderTheme } from './settings';
 import { buildTTSPlayer } from './tts-player';
 import { cleanAnnotationText } from './text-utils';
+import { annotationLocationPath, formatLocationPath, groupAnnotationsByLocation } from './annotation-location';
+import { sortAnnotationsForDisplay } from './annotation-order';
+import type { EpubAnnotation } from './store';
 import { appendCustomBgDeleteIcon, appendCustomBgPlusIcon } from './custom-bg-icons';
 
 /** 底部工具栏条目（微信读书式五键：目录 · 批注 · 进度 · 背景 · 排版） */
@@ -46,6 +49,8 @@ export class MobileChrome {
 	private visible = false;
 	private sheetBackdrop: HTMLElement | null = null;
 	private sheetOpen = false;
+	/** sheet 代际：关闭 / 换开 sheet 时递增，异步落笔（批注分组解析）过期即丢弃 */
+	private sheetSeq = 0;
 	/** sheet 关闭时的清理钩子（目录 sheet 用来清除检索高亮） */
 	private sheetCleanup: (() => void) | null = null;
 	private itemBtns = new Map<string, HTMLElement>();
@@ -156,6 +161,7 @@ export class MobileChrome {
 
 	private openSheet(title: string, build: (body: HTMLElement) => void): void {
 		this.closeSheet();
+		// closeSheet 已递增 sheetSeq，build 内读到的是本次 sheet 的代际
 		const backdrop = document.body.createDiv('fleur-epub-sheet-backdrop');
 		const sheet = backdrop.createDiv('fleur-epub-sheet');
 		const header = sheet.createDiv('fleur-epub-sheet-header');
@@ -176,6 +182,7 @@ export class MobileChrome {
 	}
 
 	private closeSheet(): void {
+		this.sheetSeq++;
 		const bd = this.sheetBackdrop;
 		this.sheetBackdrop = null;
 		this.sheetOpen = false;
@@ -365,20 +372,63 @@ export class MobileChrome {
 		});
 	}
 
-	/** 批注 sheet：全部标注（最新在前），点击定位 */
+	/** 批注 sheet：按归属路径分组（与桌面书架批注 tab / 导出笔记同口径：组序首条出现顺序、组内按排序设置），点击定位 */
 	private openAnnotationsSheet(): void {
-		const anns = [...this.view.getAnnotations()].reverse();
+		const anns = this.view.getAnnotations();
 		this.openSheet(`批注 · ${anns.length}`, (body) => {
 			if (!anns.length) {
 				body.createDiv('fleur-epub-sheet-empty').setText('还没有批注。选中文字即可高亮或写想法。');
 				return;
 			}
-			for (const ann of anns) {
-				const row = body.createDiv('fleur-epub-sheet-ann');
+			const token = this.sheetSeq;
+			const listEl = body.createDiv('fleur-epub-sheet-ann-groups');
+			const initialPaths = anns.map((ann) => annotationLocationPath(ann));
+			this.paintAnnotationsSheet(listEl, anns, initialPaths);
+			// 老批注/未存 tocPath 的按 CFI 解析完整归属路径（子书 › 章节）后重画；已存路径的立即就位
+			if (anns.some((ann) => !Array.isArray(ann.tocPath) || ann.tocPath.length === 0)) {
+				void Promise.all(anns.map(async (ann) => {
+					try {
+						const path = await this.view.resolveAnnotationLocation(ann);
+						return path.length ? path : annotationLocationPath(ann);
+					} catch {
+						return annotationLocationPath(ann);
+					}
+				})).then((resolved) => {
+					if (token !== this.sheetSeq || !listEl.isConnected) return;
+					const changed = resolved.length !== initialPaths.length
+						|| resolved.some((path, i) => path.join('\u0000') !== initialPaths[i].join('\u0000'));
+					if (changed) this.paintAnnotationsSheet(listEl, anns, resolved);
+				}).catch(() => {});
+			}
+			// 导出笔记：与桌面书架批注 tab 共用实现（annotation-export.ts）
+			const exportBtn = body.createEl('button', 'fleur-epub-sheet-export');
+			exportBtn.setText('导出笔记');
+			exportBtn.setAttribute('aria-label', '导出所有批注为 Markdown 笔记');
+			exportBtn.addEventListener('click', () => {
+				this.closeSheet();
+				this.view.exportAnnotations();
+			});
+		});
+	}
+
+	/** 批注 sheet 列表落笔：按完整归属路径分组（与桌面批注 tab 的 groupAnnotationsByLocation / 排序一致） */
+	private paintAnnotationsSheet(
+		container: HTMLElement,
+		anns: readonly EpubAnnotation[],
+		paths: readonly (readonly string[])[],
+	): void {
+		container.empty();
+		const located = anns.map((ann, i) => ({ path: paths[i] ?? [], item: ann }));
+		const groups = groupAnnotationsByLocation(located, '未命名章节');
+		const byDocument = (this.view.plugin.settings.annotationSort ?? 'time') === 'document';
+		for (const { path, items } of groups) {
+			const group = container.createDiv('fleur-epub-sheet-ann-group');
+			group.createDiv('fleur-epub-sheet-ann-group-title').setText(formatLocationPath(path, '未命名章节'));
+			for (const ann of sortAnnotationsForDisplay(items, byDocument)) {
+				const row = group.createDiv('fleur-epub-sheet-ann');
 				const dot = row.createSpan('fleur-epub-sheet-ann-dot');
 				dot.setCssStyles({ background: resolveAnnotationColor(ann.color) });
 				const main = row.createDiv('fleur-epub-sheet-ann-main');
-				main.createDiv('fleur-epub-sheet-ann-label').setText(ann.chapterLabel || '批注');
 				// 原文在上（高亮/划线/批注都显示），批注内容在下（左竖线区分，微信读书式）
 				const text = (ann.text || '').replace(/\s+/g, ' ').trim();
 				if (text) {
@@ -399,15 +449,7 @@ export class MobileChrome {
 					this.hide();
 				});
 			}
-			// 导出笔记：与桌面书架批注 tab 共用实现（annotation-export.ts）
-			const exportBtn = body.createEl('button', 'fleur-epub-sheet-export');
-			exportBtn.setText('导出笔记');
-			exportBtn.setAttribute('aria-label', '导出所有批注为 Markdown 笔记');
-			exportBtn.addEventListener('click', () => {
-				this.closeSheet();
-				this.view.exportAnnotations();
-			});
-		});
+		}
 	}
 }
 

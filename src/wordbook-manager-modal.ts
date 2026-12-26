@@ -1,6 +1,7 @@
 import { Modal, Notice, Setting, TextAreaComponent, TextComponent } from 'obsidian';
 import type FleurEpubPlugin from './main';
 import type { WordbookItem } from './settings';
+import { csvEscapeCell } from './text-utils';
 
 /**
  * 独立生词本管理（设置页「独立生词本 → 管理」打开）。
@@ -123,10 +124,9 @@ export class WordbookManagerModal extends Modal {
 	}
 
 	private async exportCsv(): Promise<void> {
-		const esc = (s: string) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
 		const lines = ['word,phonetic,meaning,addedAt'];
 		for (const w of this.plugin.settings.wordbook) {
-			lines.push([esc(w.word), esc(w.phonetic), esc(w.meaning), w.addedAt].join(','));
+			lines.push([csvEscapeCell(w.word), csvEscapeCell(w.phonetic), csvEscapeCell(w.meaning), csvEscapeCell(w.addedAt)].join(','));
 		}
 		const name = `fleur-epub-wordbook-${new Date().toISOString().slice(0, 10)}.csv`;
 		try {

@@ -5,8 +5,16 @@
 import { Notice } from 'obsidian';
 import type FleurEpubPlugin from './main';
 import type { EpubReaderView } from './reader-view';
+import type { EpubAnnotation } from './store';
 import { resolveAnnotationColor } from './reader-view';
-import { cleanAnnotationText, escapeHtmlText, hasMarkdownSyntax, sanitizeExportFileName, sanitizeVaultFolder } from './text-utils';
+import {
+	annotationLocationPath,
+	groupByLocationPath,
+	locationHeadingLevel,
+	normalizeLocationLabel,
+	type LocationGroupNode,
+} from './annotation-location';
+import { cleanAnnotationText, escapeHtmlText, hasMarkdownSyntax, sanitizeExportFileName, sanitizeVaultFolder, stripRemoteMarkdownImages } from './text-utils';
 
 /** 按背景亮度选可读前景色（导出 Markdown 高亮底色用） */
 function pickReadableFg(bg: string): string {
@@ -28,9 +36,11 @@ function normalizeWhitespace(s: string): string {
  * 批注正文写进导出笔记：AI 批注是 Markdown → 逐行引用以保留原有结构（标题/列表/表格）；
  * 手写批注压成单行，避免导出文件里铺开一大段。
  */
-function commentToQuote(comment: string): string {
-	const raw = comment.trim();
+function commentToQuote(comment: string, allowRemoteImages = false): string {
+	let raw = comment.trim();
 	if (hasMarkdownSyntax(raw)) {
+		// 默认拦截远程图片：导出笔记在 Obsidian 打开时不会向第三方图片主机发请求
+		if (!allowRemoteImages) raw = stripRemoteMarkdownImages(raw);
 		return raw
 			.split('\n')
 			.map((line) => (line.trim() ? `> ${line}` : '>'))
@@ -66,15 +76,23 @@ export async function exportAnnotationsToNote(plugin: FleurEpubPlugin, reader: E
 		}
 
 		let md = `> 导出时间：${new Date().toLocaleString('zh-CN')}\n\n`;
-		const grouped = new Map<string, typeof list>();
+		// 归属路径（合集子书 → 章节）：新批注取创建时存下的 tocPath，老批注按 CFI 解析并缓存
+		const located: Array<{ path: string[]; item: EpubAnnotation }> = [];
 		for (const ann of list) {
-			const key = ann.chapterLabel?.trim() || '未命名章节';
-			if (!grouped.has(key)) grouped.set(key, []);
-			grouped.get(key)!.push(ann);
+			let path: string[] = [];
+			try {
+				path = await reader.resolveAnnotationLocation(ann);
+			} catch {
+				path = annotationLocationPath(ann);
+			}
+			located.push({ path, item: ann });
 		}
-		for (const [chapter, items] of grouped) {
-			md += `## ${escapeHtmlText(normalizeWhitespace(chapter))}\n\n`;
-			for (const ann of items) {
+		// 层级标题：单层目录仍输出 ## 章节；合集输出 ## 子书 / ### 章节（更深层级顺势下探）
+		const groups = groupByLocationPath(located, '未命名章节');
+		const appendGroup = async (node: LocationGroupNode<EpubAnnotation>, depth: number): Promise<void> => {
+			const level = locationHeadingLevel(depth);
+			md += `${'#'.repeat(level)} ${escapeHtmlText(normalizeLocationLabel(node.label))}\n\n`;
+			for (const ann of node.items) {
 				// 旧批注存储文本可能带脚注注码：导出时按 CFI 动态清洗（不改存储）
 				const displayText = await reader.resolveAnnotationDisplayText(ann);
 				const t = escapeHtmlText(normalizeWhitespace(displayText));
@@ -86,10 +104,12 @@ export async function exportAnnotationsToNote(plugin: FleurEpubPlugin, reader: E
 					const style = ann.kind === 'wavy' ? 'wavy' : 'solid';
 					md += `<span style="text-decoration:underline;text-decoration-color:${color};text-decoration-style:${style}">${t}</span>\n\n`;
 				}
-				if (ann.comment) md += `${commentToQuote(ann.comment)}\n\n`;
+				if (ann.comment) md += `${commentToQuote(ann.comment, plugin.settings.allowRemoteImages === true)}\n\n`;
 				md += `---\n\n`;
 			}
-		}
+			for (const child of node.children) await appendGroup(child, depth + 1);
+		};
+		for (const root of groups) await appendGroup(root, 0);
 
 		await plugin.app.vault.create(notePath, md);
 		new Notice('笔记已导出', 2000);

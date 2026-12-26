@@ -79,6 +79,9 @@ export interface EpubAnnotation {
 	comment?: string;
 	/** 所在章节标题（创建时由 foliate 返回） */
 	chapterLabel?: string;
+	/** 归属路径（顶层 → 当前目录项），如合集：['子书名', '第一章']；普通书：['第一章']。
+	 *  创建批注时按目录/标题解析写入；老数据缺省时按 CFI 动态解析并回退 chapterLabel。 */
+	tocPath?: string[];
 	createdAt: number;
 	/** 最后修改时间（第二期新增）。合并时按此取新；老数据缺省 → 回落 createdAt。
 	 *  修改批注文字、改色、删除都要刷新它，否则合并会误判为「两边一样」。 */

@@ -105,3 +105,60 @@ export function sanitizeVaultFolder(folder: string): string {
 		.filter((p) => p && p !== '.' && p !== '..' && !/^[a-zA-Z]:$/.test(p))
 		.join('/');
 }
+
+/**
+ * 自定义背景 data URI 白名单校验：仅允许常见光栅图 base64。
+ * 设置随 data.json 同步/可能被篡改，值会被拼入章节样式表 url("...")，
+ * 不合法的一律忽略，避免 CSS 注入。
+ */
+export function isSafeCustomBgUri(raw: string): boolean {
+	if (typeof raw !== 'string') return false;
+	return /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/.test(raw);
+}
+
+/**
+ * CSS 字体栈清洗：阻断注入新声明/规则所需的标点与控制字符，
+ * 仅保留字体名、引号、逗号、空白等常规字符；清洗后为空则退回通用衬线栈。
+ */
+export function sanitizeCssFontStack(stack: string): string {
+	let out = '';
+	for (const ch of String(stack ?? '')) {
+		const code = ch.charCodeAt(0);
+		if (code < 0x20 || code === 0x7f || ';{}<>\\()'.includes(ch)) {
+			out += ' ';
+			continue;
+		}
+		out += ch;
+	}
+	const cleaned = out.replace(/\s+/g, ' ').trim();
+	return cleaned || '"Songti SC", "STSong", "SimSun", serif';
+}
+
+/** Markdown 远程图片语法（http/https）→ 拦截占位文本 */
+const REMOTE_IMAGE_MD_RE = /!\[([^\]]*)\]\(\s*<?(https?:\/\/[^\s)>]+)>?(?:\s+["'][^"']*["'])?\s*\)/gi;
+
+export function stripRemoteMarkdownImages(md: string): string {
+	return String(md ?? '').replace(REMOTE_IMAGE_MD_RE, (_m, alt: string) =>
+		`[已拦截远程图片${alt ? `：${alt}` : ''}]`);
+}
+
+/** Markdown 渲染后把远程 <img> 换成占位文本（本地 data:/app:// 图片不受影响） */
+export function blockRemoteImagesInDom(root: HTMLElement): void {
+	const imgs = Array.from(root.querySelectorAll('img'));
+	for (const img of imgs) {
+		const src = img.getAttribute('src') ?? '';
+		if (!/^https?:\/\//i.test(src)) continue;
+		const alt = (img.getAttribute('alt') ?? '').trim();
+		const placeholder = root.ownerDocument.createElement('span');
+		placeholder.className = 'fleur-epub-remote-img-blocked';
+		placeholder.textContent = `[已拦截远程图片${alt ? `：${alt}` : ''}]`;
+		img.replaceWith(placeholder);
+	}
+}
+
+/** CSV 单元格转义：防公式注入（= + - @ 开头前置单引号）+ 标准引号/换行转义 */
+export function csvEscapeCell(raw: string): string {
+	let s = String(raw ?? '');
+	if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+	return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}

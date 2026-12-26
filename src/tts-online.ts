@@ -193,7 +193,21 @@ async function synthesizeQwen(
 	if (!audio.url) throw new Error('千问语音合成失败：没有返回音频数据');
 
 	// 大多数情况返回 24 小时有效的 OSS 链接；下载后再转成 Blob，播放器无需跨域权限
-	const download = await requestUrl({ url: audio.url, method: 'GET', throw: false });
+	// 安全校验：返回的音频地址必须是公网 https，且不得内嵌凭据（防上游返回异常/内网 URL）
+	let audioUrl: URL;
+	try {
+		audioUrl = new URL(audio.url);
+	} catch {
+		throw new Error('千问语音合成失败：返回的音频地址不合法');
+	}
+	const host = audioUrl.hostname.toLowerCase();
+	const privateHost = host === 'localhost' || host === '::1' || host === '[::1]'
+		|| /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host)
+		|| /^169\.254\./.test(host) || /^172\.(?:1[6-9]|2\d|3[01])\./.test(host);
+	if (audioUrl.protocol !== 'https:' || privateHost || audioUrl.username || audioUrl.password) {
+		throw new Error('千问语音合成失败：音频地址必须为公网 https 且不含凭据');
+	}
+	const download = await requestUrl({ url: audioUrl.href, method: 'GET', throw: false });
 	if (download.status >= 400) {
 		throw new Error(`千问语音下载失败（HTTP ${download.status}）`);
 	}

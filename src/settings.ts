@@ -20,7 +20,7 @@ import {
 import { getFleurDictBridge } from './dict-bridge';
 import { WordbookManagerModal } from './wordbook-manager-modal';
 import { DEEPSEEK_DEFAULT_MODEL, deepSeekThinkingParam } from './deepseek-model';
-import { checkAiRequestEndpoint, loadBoundAiKeyHost, saveBoundAiKeyHost, saveBoundTtsKeyHost, validateAiEndpoint } from './net-guard';
+import { checkAiRequestEndpoint, loadBoundAiKeyHost, loadBoundTtsKeyHost, saveBoundAiKeyHost, saveBoundTtsKeyHost, validateAiEndpoint } from './net-guard';
 
 /** 阅读背景主题：浅色 / 深色 / 暖黄 / 豆绿 / 自定义背景图（微信读书式四色 + 上传图） */
 export type ReaderTheme = 'light' | 'dark' | 'sepia' | 'green' | 'custom';
@@ -214,6 +214,8 @@ export interface FleurEpubSettings {
 	wordbookSync: boolean;
 	/** WordWise 生词注释：开启后在正文生词上方绘制简要注释（词库 = FleurDict + 独立生词本合并） */
 	wordwiseEnabled: boolean;
+	/** 允许渲染 Markdown 批注/AI 回答/导出笔记中的远程图片（默认拦截，防追踪像素或意外外联） */
+	allowRemoteImages: boolean;
 	/** 听书语速（播放器可调，持久化） */
 	ttsRate: number;
 }
@@ -247,6 +249,7 @@ export const DEFAULT_SETTINGS: FleurEpubSettings = {
 	dictSyncWordbook: true,
 	wordbook: [],
 	wordwiseEnabled: false,
+	allowRemoteImages: false,
 	baseUrl: 'https://api.deepseek.com/v1',
 	// deepseek-chat / deepseek-reasoner 已于 2026-07-24 停用（请求报 Model Not Exist）；
 	// 现行默认模型是 deepseek-flash（DeepSeek-V4.1-Flash），旧配置由 loadSettings 自动迁移
@@ -281,6 +284,29 @@ export const DEFAULT_SETTINGS: FleurEpubSettings = {
 	ttsOnlineVoice: 'alloy',
 	ttsProviderConfigs: {},
 };
+
+/** 预置 AI 提供商默认端点与模型（默认 DeepSeek，覆盖国内主流大模型 + OpenAI 通用兜底） */
+const PROVIDER_DEFAULTS: Record<string, { baseUrl: string; model: string }> = {
+	deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: DEEPSEEK_DEFAULT_MODEL },
+	zhipu: { baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4' },
+	moonshot: { baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
+	qwen: { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+	doubao: { baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', model: 'doubao-pro-32k' },
+	minimax: { baseUrl: 'https://api.minimax.chat/v1', model: 'abab6.5s-chat' },
+	openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+};
+
+/**
+ * 填写密钥时是否自动绑定主机：
+ * - 已有绑定：仅当当前端点主机与绑定一致（不覆盖既有绑定）；
+ * - 无绑定：仅当端点恰为该提供商官方预设主机（认可官方地址，不认可同步来的自定义地址）。
+ * 自定义端点必须在设置里主动编辑 Base URL 完成绑定，避免被同步篡改的地址借用新填密钥。
+ */
+function shouldBindKeyHost(bound: string | null, host: string, presetBaseUrl: string): boolean {
+	if (bound) return bound === host;
+	const preset = validateAiEndpoint(presetBaseUrl);
+	return preset.ok && preset.host === host;
+}
 
 export class FleurEpubSettingTab extends PluginSettingTab {
 	plugin: FleurEpubPlugin;
@@ -566,6 +592,18 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 				}),
 			);
 
+		// ── 隐私与安全 ──
+		new Setting(containerEl).setName('隐私与安全').setHeading();
+		new Setting(containerEl)
+			.setName('允许 Markdown 远程图片')
+			.setDesc('默认关闭：批注 / AI 回答 / 导出笔记中的 http(s) 图片会被替换为占位文本，渲染时不向第三方图片主机发起请求（防追踪像素与 IP 暴露）。开启后按普通 Markdown 加载远程图片')
+			.addToggle((toggle) =>
+				toggle.setValue(this.plugin.settings.allowRemoteImages === true).onChange(async (v) => {
+					this.plugin.settings.allowRemoteImages = v;
+					await this.plugin.saveSettings();
+				}),
+			);
+
 		// ── 对照翻译 ──
 		new Setting(containerEl).setName('对照翻译').setHeading();
 
@@ -586,16 +624,7 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 		// ── AI 配置（与 fleur-pdf 对齐：多提供商 + 提示词详情预览 + 测试连接） ──
 		new Setting(containerEl).setName('AI 配置').setHeading();
 
-		// 预置提供商：默认 DeepSeek，覆盖国内主流大模型 + OpenAI 通用兜底
-		const PROVIDER_DEFAULTS: Record<string, { baseUrl: string; model: string }> = {
-			deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: DEEPSEEK_DEFAULT_MODEL },
-			zhipu: { baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4' },
-			moonshot: { baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
-			qwen: { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
-			doubao: { baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', model: 'doubao-pro-32k' },
-			minimax: { baseUrl: 'https://api.minimax.chat/v1', model: 'abab6.5s-chat' },
-			openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
-		};
+		// 预置提供商默认值见模块级 PROVIDER_DEFAULTS
 
 		new Setting(containerEl)
 			.setName('AI 提供商')
@@ -679,10 +708,13 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 					.setValue(this.plugin.settings.apiKey)
 					.onChange(async (v) => {
 						this.plugin.settings.apiKey = v.trim();
-						// 用户主动填写 Key → 绑定当前端点主机（同步来的 baseUrl 无法自行改变绑定）
+						// 填写 Key 不无条件信任当前 Base URL：仅已有绑定且主机一致，或端点恰为官方预设主机时绑定
 						if (this.plugin.settings.apiKey) {
 							const ep = validateAiEndpoint(this.plugin.settings.baseUrl);
-							if (ep.ok) saveBoundAiKeyHost(ep.host);
+							const preset = PROVIDER_DEFAULTS[this.plugin.settings.aiProvider]?.baseUrl ?? '';
+							if (ep.ok && shouldBindKeyHost(loadBoundAiKeyHost(), ep.host, preset)) {
+								saveBoundAiKeyHost(ep.host);
+							}
 						}
 						await this.plugin.saveSettings();
 					});
@@ -692,7 +724,7 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('Base URL')
-			.setDesc('OpenAI 兼容接口地址（必须 https；本机 localhost 可用 http；地址与 API Key 主机绑定，防密钥被改道）')
+			.setDesc(`OpenAI 兼容接口地址（必须 https；本机 localhost 可用 http；地址与 API Key 主机绑定，防密钥被改道）。当前绑定主机：${loadBoundAiKeyHost() ?? '未绑定（修改 Base URL 确认新端点后绑定）'}`)
 			.addText((text) => {
 				text
 					.setPlaceholder('https://api.deepseek.com/v1')
@@ -1071,10 +1103,12 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 						.setValue(currentKey)
 						.onChange(async (v) => {
 							settings[field] = v.trim();
-							// 用户主动填写密钥 → 绑定该提供商当前接口地址的主机
+							// 填写密钥：仅已有绑定且主机一致，或端点恰为该提供商官方预设主机时自动绑定
 							if (v.trim()) {
 								const ep = validateAiEndpoint(providerConfig(settings, provider).baseUrl);
-								if (ep.ok) saveBoundTtsKeyHost(provider, ep.host);
+								if (ep.ok && shouldBindKeyHost(loadBoundTtsKeyHost(provider), ep.host, preset.baseUrl)) {
+									saveBoundTtsKeyHost(provider, ep.host);
+								}
 							}
 							await this.plugin.saveSettings();
 							refreshState();
@@ -1197,7 +1231,9 @@ export class FleurEpubSettingTab extends PluginSettingTab {
 							settings.ttsCustomApiKey = v.trim();
 							if (v.trim()) {
 								const ep = validateAiEndpoint(providerConfig(settings, 'custom').baseUrl);
-								if (ep.ok) saveBoundTtsKeyHost('custom', ep.host);
+								if (ep.ok && shouldBindKeyHost(loadBoundTtsKeyHost('custom'), ep.host, '')) {
+									saveBoundTtsKeyHost('custom', ep.host);
+								}
 							}
 							await this.plugin.saveSettings();
 							const ready = Boolean(v.trim());

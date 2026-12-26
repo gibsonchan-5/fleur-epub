@@ -63,7 +63,8 @@ export class AIService {
       });
 
       if (!response.ok) {
-        const errorText = await response.text();
+        // 响应体截断后回显：避免把上游长文本/内部细节整段呈现到界面
+        const errorText = (await response.text()).slice(0, 300);
         onError?.(`请求失败 (${response.status}): ${errorText}`);
         return;
       }

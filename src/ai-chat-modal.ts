@@ -7,7 +7,7 @@ import type FleurEpubPlugin from './main';
 import { AIService } from './ai-service';
 import { resolveSystemPrompt, resolveAskHint } from './ai-prompts';
 import { isMobileUI } from './platform';
-import { escapeHtmlText, sanitizeExportFileName, sanitizeVaultFolder } from './text-utils';
+import { blockRemoteImagesInDom, escapeHtmlText, sanitizeExportFileName, sanitizeVaultFolder, stripRemoteMarkdownImages } from './text-utils';
 
 /** 创建展开图标（收起态，向上展开为大对话视图） */
 function createExpandIcon(container: Node): void {
@@ -790,6 +790,7 @@ export class AIChatPanel {
           sourceFile?.path ?? '',
           this.plugin
         );
+        if (this.plugin.settings.allowRemoteImages !== true) blockRemoteImagesInDom(responseEl);
         this.lastResponseEl = responseEl;
         this.lastActionsEl = actionsEl;
         this.buildActions(actionsEl);
@@ -927,6 +928,7 @@ export class AIChatPanel {
             sourceFile?.path ?? '',
             this.plugin
           );
+          if (this.plugin.settings.allowRemoteImages !== true) blockRemoteImagesInDom(responseEl);
           this.buildActions(actionsEl);
         }
         this.scrollToBottom();
@@ -1064,6 +1066,9 @@ export class AIChatPanel {
     const noteName = sanitizeExportFileName(`${file.basename} AI笔记 ${time}`, 'AI笔记');
     const notePath = folder ? `${folder}/${noteName}.md` : `${noteName}.md`;
 
+    const answerMd = this.plugin.settings.allowRemoteImages === true
+      ? this.rawMarkdown
+      : stripRemoteMarkdownImages(this.rawMarkdown);
     const noteContent = `> 导出时间：${new Date().toLocaleString('zh-CN')}
 
 **选中文本**：
@@ -1071,7 +1076,7 @@ export class AIChatPanel {
 
 **AI 回答**：
 
-${this.rawMarkdown}
+${answerMd}
 `;
 
     await this.plugin.app.vault.create(notePath, noteContent);

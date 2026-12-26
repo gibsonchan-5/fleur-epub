@@ -14,7 +14,7 @@
 import { App, Modal, Notice, requestUrl, normalizePath } from 'obsidian';
 import type FleurEpubPlugin from './main';
 
-/** 字体存放目录（vault 根下的隐藏目录，不进 Obsidian 索引、不占同步空间） */
+/** 字体存放目录（vault 根下的隐藏目录；Obsidian 不索引，第三方同步工具是否同步取决于其隐藏目录设置） */
 export const FONT_DIR = '.fleur-epub-fonts';
 
 export interface CatalogFont {
