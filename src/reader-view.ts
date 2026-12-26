@@ -50,13 +50,13 @@ const EDGE_CHAIN_ACC = 300;
 const CHAIN_COOL = 400;
 
 /**
- * 翻页动画时长（ms，仅 effect 分页模式下点按/键盘/滚轮的程序翻页）。
- * 桌面用指针与键盘连翻，缓起（ease-in-out）的起步阶段会被读成「迟钝」→ 调短；
- * 移动端点按是唯一翻页方式，保留长一点的时长换取更柔顺的手感。
+ * 翻页动画时长（ms，分页模式下点按/键盘/滚轮的程序翻页与手势松手 snap）。
+ * 桌面用指针与键盘连翻，调短保证跟手；移动端此前 400ms + ease-in-out 起步慢，
+ * 快速连点还会被锁排队，体感迟滞——降到 220ms 并改 easeOutCubic（起手即响应）。
  * 值经 `page-turn-ms` 属性下发给 paginator（见 applyFlow / paginator #scrollTo）。
  */
 const PAGE_TURN_MS_DESKTOP = 250;
-const PAGE_TURN_MS_MOBILE = 400;
+const PAGE_TURN_MS_MOBILE = 220;
 
 /**
  * TTS 跟读的句级切分字符集。
@@ -1900,6 +1900,9 @@ export class EpubReaderView extends FileView {
 	}
 
 	/** 给章节文档绑定 iframe 内交互：点按翻页 + 滚轮翻页 + 键盘翻页 */
+	/** 移动端 touchend 已路由点按后，抑制紧随其后的原生合成 click（防止翻页/呼出 chrome 重复触发） */
+	private mobileTapSuppressClickUntil = 0;
+
 	private bindDocEvents(doc: Document): void {
 		// 桌面全屏自动隐藏顶栏：正文在 iframe 内，指针事件不冒泡到宿主，
 		// 进入正文即说明离开了顶栏（只在顶栏当前可见时才启动收起计时）。
@@ -1912,7 +1915,12 @@ export class EpubReaderView extends FileView {
 		doc.addEventListener('click', (e: MouseEvent) => {
 			// 移动端点按路由：中央呼出 chrome、左右分区翻页（滚动模式点按即呼出）
 			if (this.chrome) {
-				this.handleMobileTap(doc, e);
+				// touchend 已完成路由的轻点：跳过其后的可信合成 click（合成链接 click 有 isTrusted=false，不受影响）
+				if (e.isTrusted && Date.now() < this.mobileTapSuppressClickUntil) {
+					this.mobileTapSuppressClickUntil = 0;
+					return;
+				}
+				this.handleMobileTap(doc, e.target, e.clientX, e.clientY);
 				return;
 			}
 			// 点击命中已有标注 → 交给 foliate 的 show-annotation 弹批注卡片，不翻页
@@ -1959,11 +1967,12 @@ export class EpubReaderView extends FileView {
 
 		doc.addEventListener('keydown', (e: KeyboardEvent) => this.handleKey(e));
 
-		// iOS 点按可靠性（滚动模式尤甚）：touch 过程中有轻微位移即被 WebKit 判为滚动，
-		// 合成 click 会被取消——脚注 / 书内链接表现为「点了没反应」「时灵时不灵」。
-		// touchend 识别「点按」手势（单指、短时长、位移 <10px）且落在链接上时，
-		// preventDefault 抑制不可靠的原生 click，改派发一次合成 click——
-		// foliate 的链接接管（link 事件）与标注命中（overlayer click）走同一链路，一并受益。
+		// 移动端轻点路由：
+		// 1) iOS 链接可靠性：touch 过程中轻微位移即被 WebKit 判为滚动、click 被取消——
+		//    touchend 识别轻点（单指、短时长、位移 <10px）且落在链接上时，改派发合成 click。
+		// 2) 翻页/呼出 chrome：不等 Android WebView 合成 click（有延迟，且 foliate 触屏
+		//    touchmove 的 preventDefault 会吞掉带抖动的手指点按 click），touchend 直接路由，
+		//    并抑制随后的可信 click，做到抬手即翻页。
 		if (isMobileUI(this.plugin)) {
 			let tap = { x: 0, y: 0, t: 0, id: -1 };
 			doc.addEventListener('touchstart', (e: TouchEvent) => {
@@ -1978,14 +1987,24 @@ export class EpubReaderView extends FileView {
 				const dt = e.timeStamp - tap.t;
 				// 多指未抬完 / 拖拽 / 长按 → 交回原生行为（选择、系统预览等）
 				if (e.touches.length > 0 || dt > 500 || dx * dx + dy * dy > 100) return;
-				const a = (e.target as HTMLElement | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
-				if (!a) return;
-				e.preventDefault();
-				a.dispatchEvent(new MouseEvent('click', {
-					bubbles: true, cancelable: true,
-					clientX: t.clientX, clientY: t.clientY,
-					view: doc.defaultView ?? undefined,
-				}));
+				const target = e.target as HTMLElement | null;
+				const a = target?.closest?.('a[href]') as HTMLAnchorElement | null;
+				if (a) {
+					e.preventDefault();
+					a.dispatchEvent(new MouseEvent('click', {
+						bubbles: true, cancelable: true,
+						clientX: t.clientX, clientY: t.clientY,
+						view: doc.defaultView ?? undefined,
+					}));
+					return;
+				}
+				if (!this.chrome) return;
+				const handled = this.handleMobileTap(doc, target, t.clientX, t.clientY);
+				if (handled) {
+					// 已处理：阻止默认行为并忽略紧随其后的合成 click
+					e.preventDefault();
+					this.mobileTapSuppressClickUntil = Date.now() + 600;
+				}
 			}, { passive: false });
 		}
 
@@ -2077,49 +2096,53 @@ export class EpubReaderView extends FileView {
 	 * 命中标注 → 放行给 foliate；中央 24% 呼出/收起 chrome；左右 38% 翻页；
 	 * 滚动模式点按任意空白处即呼出。翻页后 chrome 自动收起（微信读书行为）。
 	 */
-	private handleMobileTap(doc: Document, e: MouseEvent): void {
+	private handleMobileTap(
+		doc: Document,
+		targetArg: EventTarget | null,
+		clientX: number,
+		clientY: number,
+	): boolean {
 		const entry = (this.foliateView?.renderer?.getContents?.() ?? []).find((c: any) => c.doc === doc);
 		if (entry?.overlayer) {
-			const [hit] = entry.overlayer.hitTest({ x: e.clientX, y: e.clientY });
-			// 命中已有标注 → foliate 自己派发 show-annotation，不干预
-			if (hit) return;
+			const [hit] = entry.overlayer.hitTest({ x: clientX, y: clientY });
+			// 命中已有标注 → foliate 自己派发 show-annotation，不干预（交回 click 链路）
+			if (hit) return false;
 		}
-		const target = e.target as HTMLElement;
+		const target = targetArg as HTMLElement | null;
 		// 交互元素放行：链接 / 按钮 / 可点击元素
-		if (target.closest('a, button, [role="button"], input, textarea, select, video, audio')) return;
+		if (target?.closest?.('a, button, [role="button"], input, textarea, select, video, audio')) return false;
 		// 朗读中点按当前句（灰底高亮）→ 暂停；暂停中再点 → 续播（微信读书式）
-		if (this.tts?.isActive() && target.closest('.fleur-epub-tts-hl')) {
+		if (this.tts?.isActive() && target?.closest?.('.fleur-epub-tts-hl')) {
 			this.tts.toggle();
-			return;
+			return true;
 		}
 		// 有选段时不干预、也不拆浮层：选段结束时浏览器会补发 click，若该 click 晚于
 		// 工具条弹出到达（触摸端 click 延迟尤其明显），「先拆再查选区」就会弹出即收。
 		// 顺序必须是：先查选区 → 后收浮层。
 		const sel = doc.getSelection();
-		if (sel && !sel.isCollapsed) return;
+		if (sel && !sel.isCollapsed) return false;
 		this.hideSelectionToolbar();
 		this.hideAnnPopup();
 		const chrome = this.chrome;
-		if (!chrome) return;
+		if (!chrome) return false;
 		if (this.plugin.settings.flow !== 'paginated') {
 			chrome.toggle();
-			return;
+			return true;
 		}
-		const rel = this.tapRelX(doc, e.clientX);
-		if (rel > 1 - ZONE_RATIO) {
+		const rel = this.tapRelX(doc, clientX);
+		if (rel > 1 - ZONE_RATIO || rel < ZONE_RATIO) {
 			chrome.hide();
-			// 翻页 = 阅读位置变了，停止朗读避免与画面脱节
-			this.tts?.stop();
-			this.ttsBtn?.removeClass('is-active');
-			void this.foliateView?.next();
-		} else if (rel < ZONE_RATIO) {
-			chrome.hide();
-			this.tts?.stop();
-			this.ttsBtn?.removeClass('is-active');
-			void this.foliateView?.prev();
-		} else {
-			chrome.toggle();
+			// 翻页 = 阅读位置变了，停止朗读避免与画面脱节（未在朗读时不触碰 TTS，省掉每次翻页的取消/广播开销）
+			if (this.tts?.isActive()) {
+				this.tts.stop();
+				this.ttsBtn?.removeClass('is-active');
+			}
+			if (rel > 1 - ZONE_RATIO) void this.foliateView?.next();
+			else void this.foliateView?.prev();
+			return true;
 		}
+		chrome.toggle();
+		return true;
 	}
 
 	/** 滚轮手势 → 翻页：小位移累积、过阈值触发、触发后冷却（防触摸板惯性连翻） */

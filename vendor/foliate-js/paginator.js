@@ -16,9 +16,9 @@ const debounce = (f, wait, immediate) => {
 
 const lerp = (min, max, x) => x * (max - min) + min
 const easeOutQuad = x => 1 - (1 - x) * (1 - x)
-// fleur-epub patch: 翻页用 ease-in-out（起步加速→落位减速）。
-// easeOutQuad 起步即全速，点按翻页观感生硬；ease-in-out 更接近微信读书的手感。
-const easeInOutCubic = x => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2
+// fleur-epub patch: 程序翻页/松手 snap 用 easeOutCubic——起手即响应、落位自然减速。
+// 旧 ease-in-out 起步慢（前 1/4 时长几乎不动），在 Android 平板高刷屏上体感「迟滞」。
+const easeOutCubic = x => 1 - Math.pow(1 - x, 3)
 const animate = (a, b, duration, ease, render) => new Promise(resolve => {
     let start
     const step = now => {
@@ -960,8 +960,9 @@ export class Paginator extends HTMLElement {
             t: e.timeStamp,
             vx: 0, xy: 0,
         }
-        // fleur-epub patch: 新手势开始，清空章缘过冲累计
+        // fleur-epub patch: 新手势开始，清空章缘过冲累计，并复位「本次已滑动」标记
         this.#edgeOverscroll = null
+        this.#touchScrolled = false
     }
     #onTouchMove(e) {
         const state = this.#touchState
@@ -994,11 +995,15 @@ export class Paginator extends HTMLElement {
             if (this.#touchScrolled) e.preventDefault()
             return
         }
-        e.preventDefault()
+        // fleur-epub patch: 轻点抖动（<8px）不进入滑动，不 preventDefault（保留原生 click 给标注/按钮）、
+        // 不计 touchScrolled、不挪动位置——松手后由宿主 touchend 点按路由翻页，避免「点一下内容先抖再弹回」。
         const touch = e.changedTouches[0]
         const x = touch.screenX, y = touch.screenY
+        if (!this.#touchScrolled
+            && Math.abs(x - state.x) < 8 && Math.abs(y - state.y) < 8) return
+        e.preventDefault()
         const dx = state.x - x, dy = state.y - y
-        const dt = e.timeStamp - state.t
+        const dt = Math.max(1, e.timeStamp - state.t)
         state.x = x
         state.y = y
         state.t = e.timeStamp
@@ -1008,6 +1013,7 @@ export class Paginator extends HTMLElement {
         this.scrollBy(dx, dy)
     }
     #onTouchEnd() {
+        const wasScrolled = this.#touchScrolled
         this.#touchScrolled = false
         if (this.scrolled) {
             // fleur-epub patch: 章缘过冲达标 → 跨章（持续拖拽累计 ≥64px，或快速轻扫
@@ -1026,6 +1032,9 @@ export class Paginator extends HTMLElement {
             return
         }
 
+        // fleur-epub patch: 纯轻点（未进入滑动）不 snap——否则松手先启动一段 300ms 回弹动画，
+        // 与点按翻页的程序翻页动画抢 scrollLeft，表现为起手迟滞/回弹；轻点交给宿主路由即可。
+        if (!wasScrolled) return
         // XXX: Firefox seems to report scale as 1... sometimes...?
         // at this point I'm basically throwing `requestAnimationFrame` at
         // anything that doesn't work
@@ -1071,17 +1080,15 @@ export class Paginator extends HTMLElement {
         // FIXME: vertical-rl only, not -lr
         if (this.scrolled && this.#vertical) offset = -offset
         if ((reason === 'snap' || smooth) && this.hasAttribute('animated')) {
-            // fleur-epub patch: 点按/程序翻页（reason 'page'）用 ease-in-out，
-            // 观感更顺滑；手势松手 snap 保持 ease-out 300ms（贴合手指初速度更自然）。
-            // 时长由宿主用属性 page-turn-ms 下发（桌面调短、移动端保持柔顺）；
-            // 缺省 400 = 移动端手感，属性缺失时行为与旧版一致。
+            // fleur-epub patch: 程序翻页与手势 snap 统一走 easeOutCubic（起手即响应），
+            // 时长由宿主用属性 page-turn-ms 下发（桌面 250 / 移动端 220）；
+            // 属性缺失时沿用旧缺省（翻页 400 / snap 300）。
             const isPageTurn = reason === 'page'
-            const turnMs = isPageTurn
-                ? (Number(this.getAttribute('page-turn-ms')) || 400)
-                : 300
+            const attrMs = Number(this.getAttribute('page-turn-ms')) || 0
+            const turnMs = isPageTurn ? (attrMs || 400) : Math.min(300, attrMs || 300)
             return animate(
                 element[scrollProp], offset, turnMs,
-                isPageTurn ? easeInOutCubic : easeOutQuad,
+                isPageTurn ? easeOutCubic : (attrMs ? easeOutCubic : easeOutQuad),
                 x => element[scrollProp] = x,
             ).then(() => {
                 this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
