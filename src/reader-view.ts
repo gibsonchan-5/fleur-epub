@@ -15,7 +15,7 @@ import { cleanAnnotationText } from './text-utils';
 import { appendCustomBgDeleteIcon, appendCustomBgPlusIcon } from './custom-bg-icons';
 import { isMarkdownComment, renderAnnotationContent } from './annotation-render';
 import { TranslationEngine, findParagraphEl, collectParagraphs } from './translator';
-import type { PageTurnStyle, ReaderTheme } from './settings';
+import type { ReaderTheme } from './settings';
 import { isMobileUI } from './platform';
 import { BAR_HIDE_DELAY, isReaderFocusActive, shouldHideBarAfterLeave, toggleReaderFocus } from './focus';
 import { outerGapAttrs } from './outer-gap';
@@ -1208,7 +1208,6 @@ export class EpubReaderView extends FileView {
 				'page-turn-ms',
 				String(isMobileUI(this.plugin) ? PAGE_TURN_MS_MOBILE : PAGE_TURN_MS_DESKTOP),
 			);
-			this.applyPageTurnStyle();
 			this.applyColumnLayout();
 			// flow 切换是纯重排，foliate 不重派 load 事件 → wordwise 的 SVG 还留着
 			// 旧布局的 viewBox（翻页 = 多列总宽），必须显式重扫重画，否则注释被
@@ -1217,15 +1216,6 @@ export class EpubReaderView extends FileView {
 		}
 		this.modeBtnScroll.toggleClass('is-active', flow === 'scrolled');
 		this.modeBtnPage.toggleClass('is-active', flow === 'paginated');
-	}
-
-	/** 应用翻页效果（分页模式）：属性 page-turn-style 由 paginator 的合成动画读取 */
-	private applyPageTurnStyle(): void {
-		const renderer = this.foliateView?.renderer;
-		if (!renderer) return;
-		const raw = this.plugin.settings.pageTurnStyle;
-		const style: PageTurnStyle = raw === 'fade' || raw === 'zoom' || raw === 'none' ? raw : 'slide';
-		renderer.setAttribute('page-turn-style', style);
 	}
 
 	/** 应用分栏设置（翻页模式）：max-column-count 1 = 单栏 2 = 双栏；设置页变更时即时调用 */
@@ -3357,31 +3347,6 @@ export class EpubReaderView extends FileView {
 		}
 		renderIndent();
 
-		// ── 翻页效果（分页模式）：平移 / 淡入 / 缩放 / 无动画 ──
-		const turnRow = mkRow('翻页效果');
-		turnRow.addClass('is-seg');
-		const TURN_OPTS: Array<{ v: PageTurnStyle; label: string }> = [
-			{ v: 'slide', label: '平移' },
-			{ v: 'fade', label: '淡入' },
-			{ v: 'zoom', label: '缩放' },
-			{ v: 'none', label: '无动画' },
-		];
-		const turnBtns: HTMLElement[] = [];
-		const renderPageTurn = () =>
-			turnBtns.forEach((x, i) => x.toggleClass('is-active', (s.pageTurnStyle ?? 'slide') === TURN_OPTS[i].v));
-		for (const opt of TURN_OPTS) {
-			const b = turnRow.createEl('button', 'fleur-epub-appear-mini');
-			b.setText(opt.label);
-			b.addEventListener('click', () => {
-				s.pageTurnStyle = opt.v;
-				renderPageTurn();
-				this.applyPageTurnStyle();
-				persist();
-			});
-			turnBtns.push(b);
-		}
-		renderPageTurn();
-
 		// ── 行距 / 段距 / 上下边距 / 左右边距 / 外侧留白：滑杆 + 数值 ──
 		/** 「恢复默认排版」后把滑杆位置与数值重新同步回 get()（否则视觉停在旧值） */
 		const sliderSyncers: Array<() => void> = [];
@@ -3472,13 +3437,10 @@ export class EpubReaderView extends FileView {
 			s.fontWeight = 400;
 			s.paraIndent = true;
 			s.theme = 'light';
-			s.pageTurnStyle = 'slide';
 			fillFontOptions();
 			renderSize();
 			renderWeight();
 			renderIndent();
-			renderPageTurn();
-			this.applyPageTurnStyle();
 			sliderSyncers.forEach((sync) => sync());
 			panel.findAll('.fleur-epub-appear-swatch').forEach((d) => d.toggleClass('is-active', d.dataset.theme === 'light'));
 			persist();

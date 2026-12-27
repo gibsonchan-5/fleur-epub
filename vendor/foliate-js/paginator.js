@@ -1099,83 +1099,10 @@ export class Paginator extends HTMLElement {
             const isPageTurn = reason === 'page'
             const attrMs = Number(this.getAttribute('page-turn-ms')) || 0
             const turnMs = isPageTurn ? (attrMs || 400) : Math.min(300, attrMs || 300)
-            const styleRaw = (this.getAttribute('page-turn-style') || 'slide').toLowerCase()
-            const style = styleRaw === 'fade' || styleRaw === 'zoom' || styleRaw === 'none' ? styleRaw : 'slide'
-            if (style === 'none') {
-                // 无动画：直接落位（仍派发 relocate 更新进度/目录）
-                element[scrollProp] = offset
-                this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
-                this.#afterScroll(reason)
-                return
-            }
             const viewEl = this.#view?.element
             if (!this.scrolled && !this.#vertical && typeof viewEl?.animate === 'function') {
                 const from = element[scrollProp]
-                if (style === 'fade' || style === 'zoom') {
-                    // fleur-epub patch: 淡入淡出 / 缩放翻页——前半段旧页淡出（缩放 0.94），
-                    // 中途切页，后半段新页淡入（缩放 1.04→1）；全程合成器 opacity/transform，不逐帧改 scrollLeft。
-                    let resolveDone = () => {}
-                    const done = new Promise(resolve => { resolveDone = resolve })
-                    const slideSeq = ++this.#slideSeq
-                    const anims = []
-                    let settled = false
-                    const cleanup = () => {
-                        for (const a of anims) { try { a.cancel() } catch { /* noop */ } }
-                        anims.length = 0
-                        viewEl.style.transform = ''
-                        viewEl.style.transformOrigin = ''
-                        viewEl.style.opacity = ''
-                    }
-                    const settle = () => {
-                        if (settled) return
-                        settled = true
-                        cleanup()
-                        // 已被更新的翻页动画取代：丢弃这次迟到的收尾，只解除等待
-                        if (slideSeq !== this.#slideSeq) { resolveDone(); return }
-                        this.#slide = null
-                        this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
-                        this.#afterScroll(reason)
-                        resolveDone()
-                    }
-                    const finish = () => {
-                        element[scrollProp] = offset
-                        this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
-                        settle()
-                    }
-                    this.#slide = { finish }
-                    const half = Math.max(70, Math.round(turnMs * 0.45))
-                    const play = async () => {
-                        try {
-                            if (style === 'zoom') viewEl.style.transformOrigin = `${from + size / 2}px 50%`
-                            const outFrames = style === 'zoom'
-                                ? [{ opacity: 1, transform: 'scale(1)' }, { opacity: 0, transform: 'scale(0.94)' }]
-                                : [{ opacity: 1 }, { opacity: 0 }]
-                            const a1 = viewEl.animate(outFrames, {
-                                duration: half, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'both',
-                            })
-                            anims.push(a1)
-                            await a1.finished
-                            if (settled || slideSeq !== this.#slideSeq) return
-                            element[scrollProp] = offset
-                            this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
-                            if (style === 'zoom') viewEl.style.transformOrigin = `${offset + size / 2}px 50%`
-                            const inFrames = style === 'zoom'
-                                ? [{ opacity: 0, transform: 'scale(1.04)' }, { opacity: 1, transform: 'scale(1)' }]
-                                : [{ opacity: 0 }, { opacity: 1 }]
-                            const a2 = viewEl.animate(inFrames, {
-                                duration: Math.max(60, turnMs - half), easing: 'cubic-bezier(0, 0, 0.2, 1)', fill: 'both',
-                            })
-                            anims.push(a2)
-                            await a2.finished
-                            settle()
-                        } catch {
-                            settle()
-                        }
-                    }
-                    void play()
-                    return done
-                }
-                // 平移（默认）：WAAPI transform 合成动画，整页容器从旧位置滑到新位置（旧页滑出、新页滑入）
+                // 平移：WAAPI transform 合成动画，整页容器从旧位置滑到新位置（旧页滑出、新页滑入）
                 const delta = offset - from
                 element[scrollProp] = offset
                 this.#scrollBounds = [offset, this.atStart ? 0 : size, this.atEnd ? 0 : size]
